@@ -128,6 +128,25 @@ is an idealized logical reconstruction, not a physical terminal capture.
 Reports identify the actual encoder. Real terminal readability, throughput
 and font coverage require qualification on the target Windows Terminal.
 
+### Measured font atlas and optional colour experiments
+
+`--glyph atlas --atlas-font Consolas` measures installed fixed-width ASCII
+glyph coverage using a read-only GDI memory surface and fits actual 4×8
+coverage masks to source pixels. Missing or proportional fonts fail rather
+than silently substitute. Select a matching font in your existing terminal
+profile if desired; the program does not change machine/terminal settings.
+The derived coverage is a GDI grayscale approximation, not a capture of
+Windows Terminal's renderer or a redistributed font file. Reports identify
+font, dimensions, coverage fingerprint and glyph count.
+
+`--filter linear-box` averages in linear-light sRGB, while `--quantizer oklab`
+uses an approximate 5-bit/channel nearest-Oklab lookup into the existing
+palette. `--dither 0..32` applies a fixed Bayer encoded-RGB offset to
+quantized content samples; it does not add temporal randomness.
+Baseline box/colour/half-block behaviour remains unchanged unless opted in.
+Atlas matching is experimental and may be slower; qualify actual
+readability and appearance before treating it as a default.
+
 ### Browser commands and session rendering profiles
 
 Open the command row with Ctrl+Alt+O. Besides existing navigation commands,

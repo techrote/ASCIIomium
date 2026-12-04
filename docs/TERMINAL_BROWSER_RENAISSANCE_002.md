@@ -68,9 +68,28 @@ evidence. Four local flat-ui qualification cases check actual CEF find/clear,
 zoom-in/reset, all profiles and later CLI overrides. Physical clipboard,
 selection, IME and usability remain unqualified.
 
-Open work: font atlas and perceptual colour/contrast modelling, temporal
-coherence, upstream damage propagation, multimedia fixtures and a broader
-detached integration interface. Actual terminal
+Increment 4 uses an exact sufficient-statistics expansion for the original
+spatial mask objective and preserves numerical mask order, tie behaviour,
+rounded centroids and palette quantisation. Independent randomized
+enumeration tests compare against the former per-sample objective.
+
+The optional GDI-derived installed-font atlas uses measured 4x8 masks,
+variance-based shortlist and quantized endpoint reconstruction. It draws
+on PNG2ANSI src/core.js (tree 67ae97295ab9a9ab32fdee5410c2371e4b21ce87)
+and PNGGPU overlay/src/gpu/reference_photo.js (tree
+8b61018b27b890503b968d5937b08e858eea707a) as read-only mathematical
+references. It is a native implementation, not copied donor code. The
+detached GlyphAtlas API consumes immutable grayscale coverage and RGB
+samples, with no browser or console dependency. Optional linear-light
+sampling, 5-bit representative Oklab palette lookup and spatially fixed
+Bayer dithering are separately selectable. Actual font coverage is recorded
+as a fingerprint; terminal font matching/readability still needs physical
+observation. Two additional CEF visual cases check actual atlas capture
+and the combined colour/linear/dither path with exact incremental oracles.
+
+Open work: calibrated terminal-font matching, quantified visual quality and
+temporal stability, upstream damage propagation, multimedia fixtures and a
+broader detached integration interface. Actual terminal
 captures, physical startup/restoration, repeated lifecycle, and owner soak
 are not established by this source change. Existing CEF sandbox-disabled
 development posture remains; no public-release claim.

@@ -1,3 +1,5 @@
+#include <array>
+#include <bit>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
@@ -401,6 +403,103 @@ void TestIncrementalGlyphs() {
     }
   }
 }
+void TestExactMaskOptimization() {
+  using namespace asciiomium::render;
+  using asciiomium::geometry::ViewportTransform;
+  std::uint32_t seed=12345;
+  const auto random=[&]{ seed=seed*1664525u+1013904223u; return static_cast<std::uint8_t>(seed>>24); };
+  for(const auto mode:{GlyphMode::Quadrant,GlyphMode::Braille}) {
+    const int height=mode==GlyphMode::Quadrant?2:4;
+    const unsigned n=static_cast<unsigned>(height*2),full=(1u<<n)-1u;
+    const auto transform=ViewportTransform::Create({1,1,0,2,height,0.5,FitMode::Stretch});
+    for(int iteration=0;iteration<256;++iteration) {
+      std::array<Rgb8,8> pixels{};
+      std::vector<std::uint8_t> bytes;
+      for(unsigned i=0;i<n;++i) {
+        pixels[i]={random(),random(),random()};
+        bytes.insert(bytes.end(),{pixels[i].r,pixels[i].g,pixels[i].b,255});
+      }
+      const auto mean=[&](unsigned mask) {
+        unsigned r=0,g=0,b=0,count=0;
+        for(unsigned i=0;i<n;++i) if(mask&(1u<<i)) {r+=pixels[i].r;g+=pixels[i].g;b+=pixels[i].b;++count;}
+        return Rgb8{static_cast<std::uint8_t>((r+count/2)/count),
+                    static_cast<std::uint8_t>((g+count/2)/count),
+                    static_cast<std::uint8_t>((b+count/2)/count)};
+      };
+      const auto error=[&](unsigned mask,Rgb8 f,Rgb8 b) {
+        unsigned cost=0;
+        for(unsigned i=0;i<n;++i) {
+          const auto q=mask&(1u<<i)?f:b;
+          const int r=int(pixels[i].r)-q.r,g=int(pixels[i].g)-q.g,bl=int(pixels[i].b)-q.b;
+          cost+=static_cast<unsigned>(2*r*r+4*g*g+bl*bl);
+        }
+        return cost;
+      };
+      unsigned best=0; Rgb8 bg=mean(full),fg=bg; unsigned best_cost=error(0,fg,bg);
+      for(unsigned mask=1;mask<=(full>>1);++mask) {
+        const auto f=mean(mask),b=mean(full^mask);
+        const unsigned e=error(mask,f,b);
+        if(e<best_cost) {best_cost=e;best=mask;fg=f;bg=b;if(!e)break;}
+      }
+      if(std::popcount(best)>int(n/2)) {best^=full;std::swap(fg,bg);}
+      ImageBuffer image(2,height,std::move(bytes));
+      const auto cell=RenderGlyphs(image.view(),transform,mode).at(0,0);
+      Expect(DecodeSpatialGlyph(cell.glyph,mode)==int(best) ||
+             (fg==bg && cell.glyph==U' '),"mask optimization exact original enumeration");
+      ExpectColor(cell.foreground,fg,"exact optimized fg");
+      ExpectColor(cell.background,bg,"exact optimized bg");
+    }
+  }
+}
+void TestVisualExperiments() {
+  using namespace asciiomium::render;
+  using asciiomium::geometry::ViewportTransform;
+  const auto image=MakeImage(2,2,{{0,0,0,255},{255,255,255,255},
+                                  {0,0,0,255},{255,255,255,255}});
+  RenderConfig config; config.filter=SamplingFilter::LinearBox;
+  const auto t=ViewportTransform::Create({1,1,0,2,2,0.5,FitMode::Stretch});
+  const auto linear=RenderGlyphs(image.view(),t,GlyphMode::HalfBlock,config);
+  ExpectColor(linear.at(0,0).foreground,{188,188,188},"linear-light mean");
+  const auto baseline=RenderHalfBlock(image.view(),t);
+  ExpectColor(baseline.at(0,0).foreground,{128,128,128},"encoded mean unchanged");
+  OklabQuantizer lab(ColorMode::Indexed16);
+  Expect(lab.Quantize({0,0,0}).index==0 && lab.Quantize({255,255,255}).index==15,"Oklab endpoints");
+  Expect(lab.Quantize({40,125,220}).is_indexed(),"Oklab indexed metadata");
+  config.quantizer=&lab; config.dither_strength=12;
+  Expect(RenderGlyphs(image.view(),t,GlyphMode::Quadrant,config)==
+         RenderGlyphs(image.view(),t,GlyphMode::Quadrant,config),"fixed dither determinism");
+  GlyphMask blank, slash; slash.glyph=U'/';
+  for(int y=0;y<kAtlasRows;++y) slash.coverage[static_cast<std::size_t>(y*kAtlasColumns+3-y/2)]=255;
+  GlyphAtlas atlas({blank,slash});
+  ModeQuantizer truecolor(ColorMode::TrueColor);
+  std::array<Rgb8,kAtlasSamples> samples{};
+  std::vector<std::uint8_t> data;
+  const Rgb8 fg{240,70,30},bg{18,50,110};
+  for(int i=0;i<kAtlasSamples;++i) {
+    samples[i]=BlendCoverage(fg,bg,slash.coverage[i]);
+    auto p=samples[i]; data.insert(data.end(),{p.r,p.g,p.b,255});
+  }
+  const auto fit=atlas.Fit(samples,truecolor);
+  Expect(fit.glyph==U'/',"measured mask fit");
+  ExpectColor(fit.foreground,fg,"atlas exact fg"); ExpectColor(fit.background,bg,"atlas exact bg");
+  const ImageBuffer atlasImage(kAtlasColumns,kAtlasRows,std::move(data));
+  const auto atransform=ViewportTransform::Create({1,1,0,kAtlasColumns,kAtlasRows,0.5,FitMode::Stretch});
+  config={};config.atlas=&atlas;
+  const auto actual=RenderGlyphs(atlasImage.view(),atransform,GlyphMode::Atlas,config);
+  Expect(actual.at(0,0)==fit,"atlas geometry match");
+  IncrementalGlyphRenderer cache;
+  Expect(cache.Render(atlasImage.view(),atransform,GlyphMode::Atlas,config)==actual,"atlas cache first");
+  Expect(cache.Render(atlasImage.view(),atransform,GlyphMode::Atlas,config)==actual &&
+         cache.stats().reused_cells==1,"atlas cache reuse");
+  slash.coverage[0]=255;
+  GlyphAtlas other({blank,slash});config.atlas=&other;
+  Expect(cache.Render(atlasImage.view(),atransform,GlyphMode::Atlas,config)==
+         RenderGlyphs(atlasImage.view(),atransform,GlyphMode::Atlas,config) &&
+         cache.stats().full_render,"atlas mask identity invalidates cache");
+  bool rejected=false; try { GlyphAtlas invalid({blank,blank}); } catch(const std::invalid_argument&) {rejected=true;}
+  Expect(rejected,"duplicate atlas rejected");
+}
+
 }  // namespace
 
 int main() {
@@ -417,6 +516,8 @@ int main() {
     TestHardBoundsAndDeterminism();
     TestSpatialGlyphModes();
     TestIncrementalGlyphs();
+    TestExactMaskOptimization();
+    TestVisualExperiments();
   } catch (const std::exception& error) {
     std::cerr << "render golden test failed: " << error.what() << '\n';
     return 1;

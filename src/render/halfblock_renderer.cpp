@@ -68,12 +68,29 @@ namespace {
   return Composite(ReadPixel(source, source_x, source_y), background);
 }
 
+const std::array<double, 256>& LinearTable() {
+  static const auto table = [] {
+    std::array<double, 256> v{};
+    for (std::size_t i = 0; i < v.size(); ++i) {
+      const double s = static_cast<double>(i) / 255.0;
+      v[i] = s <= 0.04045 ? s / 12.92 : std::pow((s + 0.055) / 1.055, 2.4);
+    }
+    return v;
+  }();
+  return table;
+}
+std::uint8_t EncodeLinear(double value) noexcept {
+  const double v = std::clamp(value, 0.0, 1.0);
+  const double s = v <= 0.0031308 ? 12.92 * v : 1.055 * std::pow(v, 1.0 / 2.4) - 0.055;
+  return static_cast<std::uint8_t>(std::clamp(std::lround(s * 255.0), 0l, 255l));
+}
+
 [[nodiscard]] Rgb8 BoxSample(
     ImageView source,
     const asciiomium::geometry::RectD& content,
     int sample_x,
     int sample_y,
-    Rgb8 background) noexcept {
+    Rgb8 background, bool linear = false) noexcept {
   const double output_x0 = static_cast<double>(sample_x);
   const double output_y0 = static_cast<double>(sample_y);
   const double output_x1 = output_x0 + 1.0;
@@ -126,10 +143,19 @@ namespace {
         continue;
       }
 
-      const Rgb8 pixel = Composite(ReadPixel(source, x, y), background);
-      red += static_cast<double>(pixel.r) * weight;
-      green += static_cast<double>(pixel.g) * weight;
-      blue += static_cast<double>(pixel.b) * weight;
+      const auto raw = ReadPixel(source, x, y);
+      if (linear) {
+        const auto& lut = LinearTable();
+        const double a = raw.a / 255.0;
+        red += (lut[raw.r]*a + lut[background.r]*(1-a)) * weight;
+        green += (lut[raw.g]*a + lut[background.g]*(1-a)) * weight;
+        blue += (lut[raw.b]*a + lut[background.b]*(1-a)) * weight;
+      } else {
+        const Rgb8 pixel = Composite(raw, background);
+        red += static_cast<double>(pixel.r) * weight;
+        green += static_cast<double>(pixel.g) * weight;
+        blue += static_cast<double>(pixel.b) * weight;
+      }
       total_weight += weight;
     }
   }
@@ -142,6 +168,12 @@ namespace {
   const double image_green = green / total_weight;
   const double image_blue = blue / total_weight;
   const double background_fraction = 1.0 - image_fraction;
+  if (linear) {
+    const auto& lut = LinearTable();
+    return {EncodeLinear(image_red*image_fraction + lut[background.r]*background_fraction),
+            EncodeLinear(image_green*image_fraction + lut[background.g]*background_fraction),
+            EncodeLinear(image_blue*image_fraction + lut[background.b]*background_fraction)};
+  }
 
   const auto channel = [image_fraction, background_fraction](double image,
                                                               std::uint8_t bg) {
@@ -162,12 +194,24 @@ namespace {
     int sample_x,
     int sample_y,
     const RenderConfig& config) noexcept {
-  if (config.filter == SamplingFilter::Nearest) {
-    return NearestSample(source, content, sample_x, sample_y,
-                         config.alpha_background);
+  auto value = config.filter == SamplingFilter::Nearest
+      ? NearestSample(source, content, sample_x, sample_y, config.alpha_background)
+      : BoxSample(source, content, sample_x, sample_y, config.alpha_background,
+                  config.filter == SamplingFilter::LinearBox);
+  // Fixed spatial Bayer pattern; no random or frame-dependent state.
+  // Apply only inside the content and only when colour is quantised.
+  if (config.dither_strength && config.quantizer &&
+      config.quantizer->mode() != ColorMode::TrueColor &&
+      content.Contains(sample_x + 0.5, sample_y + 0.5)) {
+    constexpr int bayer[4][4]{{0,8,2,10},{12,4,14,6},{3,11,1,9},{15,7,13,5}};
+    const int offset = (2*bayer[sample_y & 3][sample_x & 3] - 15) *
+                       static_cast<int>(std::min(config.dither_strength, 32u)) / 15;
+    const auto shift = [offset](std::uint8_t v) {
+      return static_cast<std::uint8_t>(std::clamp(int(v) + offset, 0, 255));
+    };
+    value = {shift(value.r), shift(value.g), shift(value.b)};
   }
-  return BoxSample(source, content, sample_x, sample_y,
-                   config.alpha_background);
+  return value;
 }
 
 [[nodiscard]] std::size_t CheckedCellCount(RenderTarget target) {
@@ -275,6 +319,7 @@ char32_t EncodeSpatialGlyph(unsigned mask, GlyphMode mode) noexcept {
 struct Sum {
   unsigned r = 0, g = 0, b = 0, count = 0;
   void Add(Rgb8 p) noexcept { r += p.r; g += p.g; b += p.b; ++count; }
+  void Remove(Rgb8 p) noexcept { r -= p.r; g -= p.g; b -= p.b; --count; }
   Rgb8 Mean() const noexcept {
     if (!count) return {};
     return {static_cast<std::uint8_t>((r + count / 2) / count),
@@ -291,31 +336,46 @@ unsigned Error(Rgb8 a, Rgb8 b) noexcept {
   return static_cast<unsigned>(2 * r * r + 4 * g * g + blue * blue);
 }
 
+// Expand sum(w * (sample - centre)^2). The total sample-square term
+// is constant across partitions; each group needs only count and RGB sums.
+// All signed intermediates are below 8*7*255*255*2 on the 2x4 lattice.
+int CenterCost(const Sum& s, Rgb8 center) noexcept {
+  const int r = center.r, g = center.g, b = center.b;
+  return int(s.count) * (2*r*r + 4*g*g + b*b) -
+         2 * (2*r*int(s.r) + 4*g*int(s.g) + b*int(s.b));
+}
+
 TerminalCell FitSpatial(const std::array<Rgb8, 8>& samples, unsigned n,
                         GlyphMode mode, const ColorQuantizer& quantizer) {
   const unsigned full = (1u << n) - 1u;
   Sum total;
-  for (unsigned i = 0; i < n; ++i) total.Add(samples[i]);
+  unsigned square_sum = 0;
+  for (unsigned i = 0; i < n; ++i) {
+    total.Add(samples[i]);
+    square_sum += Error(samples[i], {});
+  }
   Rgb8 bg = total.Mean(), fg = bg;
-  unsigned best = 0, best_cost = 0;
-  for (unsigned i = 0; i < n; ++i) best_cost += Error(samples[i], bg);
+  unsigned best = 0;
+  unsigned best_cost = static_cast<unsigned>(int(square_sum) + CenterCost(total, bg));
 
   // Exhaustive complementary binary partitions (8 or 128 incl. flat).
   // Evaluate unquantised rounded centroids; quantise only the selected pair.
   // Fixed iteration order resolves ties; no frame-history dependence.
   if (best_cost != 0) {
+    Sum a;
     for (unsigned mask = 1; mask <= (full >> 1); ++mask) {
-      Sum a;
-      for (unsigned bits = mask; bits; bits &= bits - 1) {
-        a.Add(samples[std::countr_zero(bits)]);
+      // Binary carry updates only the bits which changed since the preceding
+      // numerical mask. The former exact objective/tie order is unchanged.
+      for (unsigned bits = mask ^ (mask - 1); bits; bits &= bits - 1) {
+        const unsigned i = std::countr_zero(bits);
+        if (mask & (1u << i)) a.Add(samples[i]);
+        else a.Remove(samples[i]);
       }
       const Sum b{total.r - a.r, total.g - a.g, total.b - a.b,
                   total.count - a.count};
       const auto p = a.Mean(), q = b.Mean();
-      unsigned cost = 0;
-      for (unsigned i = 0; i < n && cost < best_cost; ++i) {
-        cost += Error(samples[i], (mask & (1u << i)) ? p : q);
-      }
+      const unsigned cost = static_cast<unsigned>(int(square_sum) +
+          CenterCost(a, p) + CenterCost(b, q));
       if (cost < best_cost) {
         best_cost = cost;
         best = mask;
@@ -338,6 +398,15 @@ TerminalCell FitSpatial(const std::array<Rgb8, 8>& samples, unsigned n,
   return {EncodeSpatialGlyph(best, mode), qfg, qbg};
 }
 
+TerminalCell AtlasCell(ImageView source,const asciiomium::geometry::RectD& content,
+                       int col,int row,const RenderConfig& config,
+                       const ColorQuantizer& quantizer) {
+  std::array<Rgb8,kAtlasSamples> samples{};
+  for(int y=0;y<kAtlasRows;++y) for(int x=0;x<kAtlasColumns;++x)
+    samples[static_cast<std::size_t>(y*kAtlasColumns+x)]=Sample(source,content,
+        col*kAtlasColumns+x,row*kAtlasRows+y,config);
+  return config.atlas->Fit(samples,quantizer);
+}
 TerminalCell SpatialCell(ImageView source, const asciiomium::geometry::RectD& content,
                          int col, int content_row, int subrows,
                          GlyphMode mode, const RenderConfig& config,
@@ -357,6 +426,7 @@ std::string_view GlyphModeName(GlyphMode mode) noexcept {
     case GlyphMode::HalfBlock: return "halfblock-u2580";
     case GlyphMode::Quadrant: return "quadrant-2x2";
     case GlyphMode::Braille: return "braille-2x4";
+    case GlyphMode::Atlas: return "font-atlas-4x8";
   }
   return "unknown";
 }
@@ -366,6 +436,7 @@ bool TryParseGlyphMode(std::string_view text, GlyphMode* mode) noexcept {
   if (text == "halfblock") *mode = GlyphMode::HalfBlock;
   else if (text == "quadrant") *mode = GlyphMode::Quadrant;
   else if (text == "braille") *mode = GlyphMode::Braille;
+  else if (text == "atlas") *mode = GlyphMode::Atlas;
   else return false;
   return true;
 }
@@ -393,17 +464,19 @@ TerminalFrame RenderGlyphs(
     ImageView source, const asciiomium::geometry::ViewportTransform& transform,
     GlyphMode mode, const RenderConfig& config) {
   if (mode == GlyphMode::HalfBlock) return RenderHalfBlock(source, transform, config);
-  if (mode != GlyphMode::Quadrant && mode != GlyphMode::Braille)
+  if (mode != GlyphMode::Quadrant && mode != GlyphMode::Braille && mode != GlyphMode::Atlas)
     throw std::invalid_argument("invalid glyph mode");
+  if (mode == GlyphMode::Atlas && !config.atlas) throw std::invalid_argument("atlas mode requires measured masks");
   if (!source.valid() || source.width != transform.browser_width() ||
       source.height != transform.browser_height())
     throw std::invalid_argument("source does not match authoritative viewport");
 
-  const int subrows = mode == GlyphMode::Braille ? 4 : 2;
+  const int subrows = mode == GlyphMode::Atlas ? kAtlasRows : (mode == GlyphMode::Braille ? 4 : 2);
+  const int subcols = mode == GlyphMode::Atlas ? kAtlasColumns : 2;
   const double ys = subrows / 2.0;
   const auto& old = transform.content_sample_rect();
   const asciiomium::geometry::RectD content{
-      old.x * 2, old.y * ys, old.width * 2, old.height * ys};
+      old.x * subcols, old.y * ys, old.width * subcols, old.height * ys};
   const RenderTarget target{transform.terminal_columns(), transform.terminal_rows()};
   static const ModeQuantizer truecolor(ColorMode::TrueColor);
   const ColorQuantizer& quantizer = config.quantizer ? *config.quantizer : truecolor;
@@ -416,8 +489,10 @@ TerminalFrame RenderGlyphs(
         cells.push_back({U' ', blank, blank});
         continue;
       }
-      cells.push_back(SpatialCell(source, content, col,
-          row - transform.reserved_rows(), subrows, mode, config, quantizer));
+      cells.push_back(mode == GlyphMode::Atlas
+          ? AtlasCell(source,content,col,row-transform.reserved_rows(),config,quantizer)
+          : SpatialCell(source, content, col,
+              row - transform.reserved_rows(), subrows, mode, config, quantizer));
     }
   }
   return TerminalFrame(target.columns, target.rows, std::move(cells));
@@ -428,6 +503,7 @@ void IncrementalGlyphRenderer::Reset() noexcept {
   // Release rather than retain arbitrarily large old geometry after fallback.
   std::vector<std::uint8_t>().swap(previous_source_);
   previous_frame_ = TerminalFrame{};
+  atlas_masks_.clear();
   stats_ = {};
 }
 
@@ -437,8 +513,9 @@ TerminalFrame IncrementalGlyphRenderer::Render(
   if (!source.valid() || source.width != transform.browser_width() ||
       source.height != transform.browser_height())
     throw std::invalid_argument("source does not match authoritative viewport");
-  if (mode != GlyphMode::HalfBlock && mode != GlyphMode::Quadrant && mode != GlyphMode::Braille)
+  if (mode != GlyphMode::HalfBlock && mode != GlyphMode::Quadrant && mode != GlyphMode::Braille && mode != GlyphMode::Atlas)
     throw std::invalid_argument("invalid glyph mode");
+  if (mode == GlyphMode::Atlas && !config.atlas) throw std::invalid_argument("atlas mode requires measured masks");
 
   const int cols = transform.terminal_columns(), rows = transform.terminal_rows();
   const auto count = static_cast<std::size_t>(cols) * rows;
@@ -446,8 +523,9 @@ TerminalFrame IncrementalGlyphRenderer::Render(
   const auto bytes = row_bytes * source.height;
   // Only the immutable, built-in quantisers have a stable mode identity.
   const auto* builtin = dynamic_cast<const ModeQuantizer*>(config.quantizer);
-  const ColorMode colors = builtin ? builtin->mode() : ColorMode::TrueColor;
-  if ((config.quantizer && !builtin) || bytes > kMaxSourceBytes ||
+  const auto* perceptual = dynamic_cast<const OklabQuantizer*>(config.quantizer);
+  const ColorMode colors = config.quantizer ? config.quantizer->mode() : ColorMode::TrueColor;
+  if ((config.quantizer && !builtin && !perceptual) || bytes > kMaxSourceBytes ||
       count > kMaxCachedCells) {
     Reset();
     auto frame = RenderGlyphs(source, transform, mode, config);
@@ -459,6 +537,8 @@ TerminalFrame IncrementalGlyphRenderer::Render(
   const bool compatible = transform_ && *transform_ == transform &&
       format_ == source.format && mode_ == mode && colors_ == colors &&
       filter_ == config.filter && background_ == config.alpha_background &&
+      perceptual_ == (perceptual != nullptr) && dither_strength_ == config.dither_strength &&
+      (mode != GlyphMode::Atlas || atlas_masks_ == config.atlas->masks()) &&
       previous_source_.size() == bytes && previous_frame_.size() == count;
   IncrementalRenderStats next{};
   std::vector<std::uint8_t> dirty;
@@ -504,10 +584,11 @@ TerminalFrame IncrementalGlyphRenderer::Render(
     auto cells = previous_frame_.cells();
     static const ModeQuantizer truecolor(ColorMode::TrueColor);
     const ColorQuantizer& quantizer = config.quantizer ? *config.quantizer : truecolor;
-    const int subrows = mode == GlyphMode::Braille ? 4 : 2;
+    const int subrows = mode == GlyphMode::Atlas ? kAtlasRows : (mode == GlyphMode::Braille ? 4 : 2);
+    const int subcols = mode == GlyphMode::Atlas ? kAtlasColumns : 2;
     const auto& old = transform.content_sample_rect();
     const double ys = subrows / 2.0;
-    const asciiomium::geometry::RectD spatial{old.x * 2, old.y * ys, old.width * 2, old.height * ys};
+    const asciiomium::geometry::RectD spatial{old.x * subcols, old.y * ys, old.width * subcols, old.height * ys};
     for (int r = transform.reserved_rows(); r < rows; ++r) {
       for (int col = 0; col < cols; ++col) {
         const auto i = static_cast<std::size_t>(r) * cols + col;
@@ -518,6 +599,8 @@ TerminalFrame IncrementalGlyphRenderer::Render(
           const auto upper = quantizer.Quantize(Sample(source, old, col, cr * 2, config));
           const auto lower = quantizer.Quantize(Sample(source, old, col, cr * 2 + 1, config));
           cells[i] = {kUpperHalfBlock, upper, lower};
+        } else if (mode == GlyphMode::Atlas) {
+          cells[i] = AtlasCell(source,spatial,col,cr,config,quantizer);
         } else {
           cells[i] = SpatialCell(source, spatial, col, cr, subrows, mode, config, quantizer);
         }
@@ -530,6 +613,7 @@ TerminalFrame IncrementalGlyphRenderer::Render(
   // A cache publication must not leave compatible metadata attached to stale
   // source/frame state if an allocation fails. Prepare both owning copies first.
   auto committed_frame = frame;
+  auto committed_masks = mode == GlyphMode::Atlas ? config.atlas->masks() : std::vector<GlyphMask>{};
   // Reuse allocation after a stable geometry; resize may throw before any
   // source bytes are modified. The following row copies cannot throw.
   previous_source_.resize(bytes);
@@ -543,6 +627,9 @@ TerminalFrame IncrementalGlyphRenderer::Render(
   colors_ = colors;
   filter_ = config.filter;
   background_ = config.alpha_background;
+  perceptual_ = perceptual != nullptr;
+  dither_strength_ = config.dither_strength;
+  atlas_masks_ = std::move(committed_masks);
   stats_ = next;
   return frame;
 }

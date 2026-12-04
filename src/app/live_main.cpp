@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "app/build_info.h"
+#include "app/windows_glyph_atlas.h"
 #include "browser/cef_key_translator.h"
 #include "app/resource_paths.h"
 #include "browser/cef_pointer_translator.h"
@@ -74,6 +75,10 @@ struct Options {
   bool differential_output = false;
   bool compare_emitter = false;
   std::string render_profile = "reference";
+  std::string atlas_font = "Consolas";
+  bool atlas_font_explicit = false;
+  bool perceptual_quantizer = false;
+  int dither_strength = 0;
   bool incremental_render = false;
   bool verify_incremental = false;
   int full_repaint_ms = 0;
@@ -131,6 +136,9 @@ struct LiveEvidence {
   int terminal_columns = 0;
   int terminal_rows = 0;
   std::uint64_t popup_composited_frames = 0;
+  std::string atlas_fingerprint;
+  int atlas_pixel_width = 0, atlas_pixel_height = 0;
+  std::size_t atlas_glyph_count = 0;
   std::uint64_t incremental_sampled_cells = 0;
   std::uint64_t incremental_reused_cells = 0;
   std::uint64_t incremental_full_frames = 0;
@@ -230,6 +238,10 @@ bool ParseFilter(std::string_view text,
     *filter = asciiomium::render::SamplingFilter::BoxAverage;
     return true;
   }
+  if (text == "linear-box") {
+    *filter = asciiomium::render::SamplingFilter::LinearBox;
+    return true;
+  }
   if (text == "nearest") {
     *filter = asciiomium::render::SamplingFilter::Nearest;
     return true;
@@ -243,6 +255,8 @@ std::string_view FilterName(asciiomium::render::SamplingFilter filter) {
       return "nearest";
     case asciiomium::render::SamplingFilter::BoxAverage:
       return "box";
+    case asciiomium::render::SamplingFilter::LinearBox:
+      return "linear-box";
   }
   return "unknown";
 }
@@ -260,10 +274,13 @@ void PrintUsage() {
       << "  --cef-fps N             CEF windowless frame-rate cap, 1..60 (default 60)\n"
       << "  --colors MODE           true|16|256|512|1024 (default 1024)\n"
       << "  --render-profile NAME   text|photo|motion|art (place before explicit overrides)\n"
-      << "  --glyph MODE            halfblock|quadrant|braille (default halfblock)\n"
+      << "  --glyph MODE            halfblock|quadrant|braille|atlas (default halfblock)\n"
       << "  --incremental           reuse unchanged composited-source cells (opt-in)\n"
       << "  --verify-incremental    compare each incremental frame to full reference (adds work)\n"
-      << "  --filter MODE           box|nearest (default box)\n"
+      << "  --atlas-font NAME       installed fixed-width font (default Consolas; atlas only)\n"
+      << "  --quantizer MODE        baseline|oklab (default baseline; 5-bit lookup)\n"
+      << "  --dither N              fixed ordered RGB offset, 0..32 (default 0)\n"
+      << "  --filter MODE           box|nearest|linear-box (default box)\n"
       << "  --fit MODE              contain|stretch (default contain)\n"
       << "  --cell-aspect RATIO     cell width/height, 0.05..4 (default 0.5)\n"
       << "  --geometry-debug        log viewport generations and mappings to stderr\n"
@@ -393,6 +410,17 @@ bool ParseArgs(int argc, char** argv, Options* options) {
     } else if (arg == "--glyph") {
       if (i + 1 >= argc || !asciiomium::render::TryParseGlyphMode(argv[i + 1], &options->glyph_mode)) return false;
       ++i;
+    } else if (arg == "--atlas-font") {
+      if (!take_string(&options->atlas_font)) return false;
+      options->atlas_font_explicit = true;
+    } else if (arg == "--quantizer") {
+      if (i + 1 >= argc) return false;
+      const std::string_view mode(argv[++i]);
+      if (mode == "oklab") options->perceptual_quantizer = true;
+      else if (mode == "baseline") options->perceptual_quantizer = false;
+      else return false;
+    } else if (arg == "--dither") {
+      if (!take_int(0,32,&options->dither_strength)) return false;
     } else if (arg == "--incremental") {
       options->incremental_render = true;
     } else if (arg == "--verify-incremental") {
@@ -446,6 +474,7 @@ bool ParseArgs(int argc, char** argv, Options* options) {
     }
   }
 
+  if (options->atlas_font_explicit && options->glyph_mode != asciiomium::render::GlyphMode::Atlas) return false;
   if (options->benchmark_duration_ms > 0) {
     if (options->max_frames != 0 ||
         (options->duration_ms != 0 && options->duration_ms != options->benchmark_duration_ms)) {
@@ -586,7 +615,8 @@ void WriteBinaryFile(const std::filesystem::path& path, std::string_view bytes) 
 
 void WriteTerminalFrameSvg(const std::filesystem::path& path,
                            const asciiomium::render::TerminalFrame& frame,
-                           asciiomium::render::GlyphMode mode) {
+                           asciiomium::render::GlyphMode mode,
+                           const asciiomium::render::GlyphAtlas* atlas) {
   if (frame.columns() <= 0 || frame.rows() <= 0) {
     throw std::invalid_argument("cannot write SVG for empty terminal frame");
   }
@@ -620,7 +650,13 @@ void WriteTerminalFrameSvg(const std::filesystem::path& path,
       const int y = row * kCellHeight;
       using asciiomium::render::GlyphMode;
       const int mask = asciiomium::render::DecodeSpatialGlyph(cell.glyph, mode);
-      if (mode == GlyphMode::HalfBlock && cell.glyph == asciiomium::render::kUpperHalfBlock) {
+      const auto* coverage = mode == GlyphMode::Atlas && atlas ? atlas->Find(cell.glyph) : nullptr;
+      if (coverage) {
+        for (int sy=0;sy<asciiomium::render::kAtlasRows;++sy)
+          for (int sx=0;sx<asciiomium::render::kAtlasColumns;++sx)
+            rect(x+sx,y+sy,1,1,asciiomium::render::BlendCoverage(cell.foreground.rgb,
+                cell.background.rgb,coverage->coverage[static_cast<std::size_t>(sy*4+sx)]));
+      } else if (mode == GlyphMode::HalfBlock && cell.glyph == asciiomium::render::kUpperHalfBlock) {
         rect(x, y, 4, 4, cell.foreground.rgb);
         rect(x, y + 4, 4, 4, cell.background.rgb);
       } else if (mask >= 0) {
@@ -685,6 +721,8 @@ asciiomium::runtime::TelemetryReport MakeTelemetryReport(
   if (options.url.empty()) config.fixture_id = options.fixture;
   config.glyph_encoder = asciiomium::render::GlyphModeName(options.glyph_mode);
   config.colors = asciiomium::render::ColorModeName(options.color_mode);
+  config.quantizer = options.perceptual_quantizer ? "oklab-lut5" : "baseline";
+  config.dither_strength = options.dither_strength;
   config.sampling = FilterName(options.filter);
   config.fit = asciiomium::geometry::FitModeName(options.fit_mode);
   config.emitter = options.differential_output ? "differential" : "full";
@@ -835,6 +873,13 @@ void WriteReport(const std::filesystem::path& path,
       << asciiomium::geometry::FitModeName(options.fit_mode)
       << "\",\"cell_aspect\":" << options.cell_aspect
       << ",\"render_profile\":\"" << options.render_profile << "\""
+      << ",\"quantizer\":\"" << (options.perceptual_quantizer ? "oklab-lut5" : "baseline") << "\""
+      << ",\"dither_strength\":" << options.dither_strength
+      << ",\"atlas_font\":" << (evidence.atlas_glyph_count ? "\"" + JsonEscape(options.atlas_font) + "\"" : "null")
+      << ",\"atlas_glyph_count\":" << evidence.atlas_glyph_count
+      << ",\"atlas_pixel_width\":" << evidence.atlas_pixel_width
+      << ",\"atlas_pixel_height\":" << evidence.atlas_pixel_height
+      << ",\"atlas_fingerprint\":\"" << evidence.atlas_fingerprint << "\""
       << ",\"incremental\":" << (options.incremental_render ? "true" : "false")
       << ",\"incremental_verify\":" << (options.verify_incremental ? "true" : "false")
       << ",\"incremental_sampled_cells\":" << evidence.incremental_sampled_cells
@@ -1130,6 +1175,12 @@ int BrowserProcessMain(const Options& options, const CefMainArgs& main_args,
                        CefRefPtr<CefApp> app) {
   // Resolve/validate all filesystem and URL options before CEF owns resources.
   const auto initial_url = ResolveUrl(options);
+  std::optional<asciiomium::WindowsGlyphAtlas> atlas;
+  if (options.glyph_mode == asciiomium::render::GlyphMode::Atlas)
+    atlas.emplace(asciiomium::CaptureWindowsGlyphAtlas(options.atlas_font));
+  asciiomium::render::ModeQuantizer quantizer(options.color_mode);
+  std::optional<asciiomium::render::OklabQuantizer> perceptual;
+  if (options.perceptual_quantizer) perceptual.emplace(options.color_mode);
   asciiomium::browser::ProfileSession profile(options.profile, options.private_mode,
                                                asciiomium::DevelopmentSourceDirectory());
   asciiomium::browser::BrowserRuntimeOptions runtime;
@@ -1157,6 +1208,13 @@ int BrowserProcessMain(const Options& options, const CefMainArgs& main_args,
   evidence.build_info = asciiomium::GetBuildInfo();
   evidence.url = initial_url;
   evidence.private_mode = profile.private_mode();
+  if (atlas) {
+    evidence.atlas_glyph_count = atlas->atlas.masks().size();
+    evidence.atlas_pixel_width = atlas->pixel_width;
+    evidence.atlas_pixel_height = atlas->pixel_height;
+    std::ostringstream hash; hash << std::hex << std::setw(16) << std::setfill('0') << atlas->atlas.fingerprint();
+    evidence.atlas_fingerprint = hash.str();
+  }
 
   auto frame_store = std::make_shared<asciiomium::browser::SourceFrameStore>();
   CefRefPtr<asciiomium::browser::OsrClient> client(
@@ -1216,13 +1274,14 @@ int BrowserProcessMain(const Options& options, const CefMainArgs& main_args,
   cef_session.BrowserCreationStarted(client);
 
   asciiomium::runtime::FrameScheduler scheduler(options.fps);
-  asciiomium::render::ModeQuantizer quantizer(options.color_mode);
   asciiomium::render::RenderConfig render_config;
   asciiomium::render::IncrementalGlyphRenderer incremental;
   render_config.filter = options.filter;
   render_config.fit_mode = options.fit_mode;
   render_config.cell_aspect = options.cell_aspect;
-  render_config.quantizer = &quantizer;
+  render_config.quantizer = perceptual ? static_cast<const asciiomium::render::ColorQuantizer*>(&*perceptual) : &quantizer;
+  render_config.atlas = atlas ? &atlas->atlas : nullptr;
+  render_config.dither_strength = static_cast<unsigned>(options.dither_strength);
 
   asciiomium::geometry::ViewportState viewport_state;
   int target_columns = options.columns;
@@ -1797,7 +1856,7 @@ int BrowserProcessMain(const Options& options, const CefMainArgs& main_args,
 
   try {
     if (!options.evidence_svg.empty() && have_terminal_frame) {
-      WriteTerminalFrameSvg(options.evidence_svg, last_terminal_frame, options.glyph_mode);
+      WriteTerminalFrameSvg(options.evidence_svg, last_terminal_frame, options.glyph_mode, render_config.atlas);
     }
     if (!options.vt_output.empty() && have_terminal_frame) {
       // A final delta alone is not replayable. This evidence artifact always

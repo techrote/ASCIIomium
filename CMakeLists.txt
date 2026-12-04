@@ -131,6 +131,8 @@ set_target_properties(asciiomium_input PROPERTIES FOLDER "ASCIIomium")
 add_library(asciiomium_render STATIC
   src/render/color_quantizer.cpp
   src/render/color_quantizer.h
+  src/render/glyph_atlas.cpp
+  src/render/glyph_atlas.h
   src/render/halfblock_renderer.cpp
   src/render/halfblock_renderer.h
   src/render/ppm_loader.cpp
@@ -229,14 +231,15 @@ target_link_libraries(asciiomium PRIVATE
 target_compile_features(asciiomium PRIVATE cxx_std_20)
 set_target_properties(asciiomium PROPERTIES FOLDER "ASCIIomium")
 
-add_executable(asciiomium_live src/app/live_main.cpp)
+add_executable(asciiomium_live src/app/live_main.cpp src/app/windows_glyph_atlas.cpp src/app/windows_glyph_atlas.h)
 target_link_libraries(asciiomium_live PRIVATE
   asciiomium_build_info
   asciiomium_resources
   asciiomium_browser
   asciiomium_render
   asciiomium_runtime
-  asciiomium_terminal)
+  asciiomium_terminal
+  Gdi32)
 target_compile_features(asciiomium_live PRIVATE cxx_std_20)
 target_compile_definitions(asciiomium_live PRIVATE
   __STDC_CONSTANT_MACROS

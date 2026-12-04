@@ -24,6 +24,7 @@ $encoders = @{ halfblock='halfblock-u2580'; quadrant='quadrant-2x2'; braille='br
 $results = [System.Collections.Generic.List[object]]::new()
 $incrementalResults = [System.Collections.Generic.List[object]]::new()
 $controlResults = [System.Collections.Generic.List[object]]::new()
+$visualResults = [System.Collections.Generic.List[object]]::new()
 $summaryPath = Join-Path $output 'summary.json'
 # Write an incomplete checkpoint before the first run and after each success.
 # A failed run retains previous observations, native logs and any partial files.
@@ -42,6 +43,7 @@ function Write-Summary([string]$status, [string]$failure = '') {
     cases = $results.ToArray()
     incremental_cases = $incrementalResults.ToArray()
     browser_control_cases = $controlResults.ToArray()
+    visual_experiment_cases = $visualResults.ToArray()
   } | ConvertTo-Json -Depth 16 | Set-Content -Encoding utf8 $summaryPath
 }
 Write-Summary 'incomplete'
@@ -162,6 +164,27 @@ try {
     if ($case.Name -eq 'zoom-reset' -and ($r.browser.zoom_requests -ne 2 -or $null -eq $r.browser.zoom_level -or [Math]::Abs($r.browser.zoom_level) -gt 0.00001)) { throw 'CEF zoom reset not established' }
     if ($raw.Contains('Solid surfaces')) { throw 'Search query leaked into report' }
     $controlResults.Add([ordered]@{ case=$case.Name; profile=$case.Profile; find_notifications=$r.browser.find_notifications; find_count=$r.browser.find_count; zoom_requests=$r.browser.zoom_requests; zoom_level=$r.browser.zoom_level; report_sha256=(Get-FileHash -Algorithm SHA256 $report).Hash.ToLowerInvariant() })
+    Write-Summary 'incomplete'
+  }
+  foreach ($case in @(
+    @{ Name='atlas'; Fixture='raster-imagery'; Glyph='atlas'; Encoder='font-atlas-4x8'; Filter='box'; Quantizer='baseline'; Dither=0; Color='true' },
+    @{ Name='oklab-dither'; Fixture='colour-ramps'; Glyph='quadrant'; Encoder='quadrant-2x2'; Filter='linear-box'; Quantizer='oklab'; Dither=12; Color='256' }
+  )) {
+    $report = Join-Path $output "visual-$($case.Name).json"
+    $svg = Join-Path $output "visual-$($case.Name).svg"
+    $vt = Join-Path $output "visual-$($case.Name).vt"
+    $log = Join-Path $output "visual-$($case.Name).log"
+    & $exe --private --fixture $case.Fixture --freeze --glyph $case.Glyph --filter $case.Filter --quantizer $case.Quantizer --dither $case.Dither --colors $case.Color --width 640 --height 360 --columns 120 --rows 40 --fps 20 --verify-incremental --emitter differential --benchmark 5s --no-terminal --quiet --report $report --evidence-svg $svg --vt-output $vt > $log 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "Visual experiment failed: $($case.Name)" }
+    $r = Get-Content -Raw $report | ConvertFrom-Json
+    if (-not $r.runtime.closed_cleanly -or -not $r.browser.profile_cleanup -or -not $r.load.complete -or $r.telemetry.identity.source_revision -ne $revision -or $r.telemetry.identity.source_tree -ne $tree -or $r.telemetry.identity.source_dirty) { throw "Visual identity/lifecycle: $($case.Name)" }
+    if ($r.renderer.glyph_encoder -ne $case.Encoder -or $r.renderer.sampling_filter -ne $case.Filter -or $r.renderer.dither_strength -ne $case.Dither -or $r.renderer.incremental_verified_frames -ne $r.telemetry.output.rendered_frames) { throw "Visual options/oracle mismatch: $($case.Name)" }
+    if ($case.Name -eq 'atlas') {
+      if ($r.renderer.atlas_font -ne 'Consolas' -or $r.renderer.atlas_glyph_count -lt 64 -or $r.renderer.atlas_fingerprint -notmatch '^[0-9a-f]{16}$') { throw 'Measured installed-font atlas not established' }
+      [xml]$image = Get-Content -Raw $svg
+      if ($image.DocumentElement.GetElementsByTagName('rect').Count -ne (1+120*40*32)) { throw 'Atlas SVG does not reconstruct the measured coverage lattice' }
+    } elseif ($r.telemetry.configuration.quantizer -ne 'oklab-lut5' -or $r.telemetry.configuration.dither_strength -ne 12) { throw 'Oklab/dither provenance missing' }
+    $visualResults.Add([ordered]@{case=$case.Name; renderer=$r.renderer; conversion=$r.telemetry.timing.conversion; report_sha256=(Get-FileHash -Algorithm SHA256 $report).Hash.ToLowerInvariant(); svg_sha256=(Get-FileHash -Algorithm SHA256 $svg).Hash.ToLowerInvariant(); vt_sha256=(Get-FileHash -Algorithm SHA256 $vt).Hash.ToLowerInvariant()})
     Write-Summary 'incomplete'
   }
   & $exe --glyph invalid --no-terminal --benchmark 3s > (Join-Path $output 'invalid-glyph.log') 2>&1
