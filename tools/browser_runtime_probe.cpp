@@ -160,6 +160,9 @@ int Probe(int argc, char** argv, const CefMainArgs& main_args, CefRefPtr<CefApp>
   bool passed = false;
   std::string failure;
   int verified_transitions = 0;
+  bool download_hover_observed = false;
+  bool download_press_observed = false;
+  bool download_click_observed = false;
   std::string lifecycle_phase;
   bool phase_reached = false;
   std::uint64_t resize_baseline_generation = 0;
@@ -280,7 +283,43 @@ int Probe(int argc, char** argv, const CefMainArgs& main_args, CefRefPtr<CefApp>
             "download.default_directory", value, error), "cannot bound default download directory");
       }
       Require(PumpUntil(client, [&] { return frames->SnapshotState().view_generation > 0; }), "download page has no paint");
-      Click(client);
+      // A committed document and an old view paint do not establish compositor
+      // hit-test readiness. Require trusted DOM acknowledgements, then send
+      // exactly one press/release pair. No retry of the actual download.
+      CefPointerDispatch gesture{};
+      gesture.kind = CefPointerDispatchKind::Move;
+      auto next_move = Clock::now();
+      bool alternate = false;
+      download_hover_observed = PumpUntil(client, [&] {
+        if (client->MainTitle() == "HOVER:download") return true;
+        if (Clock::now() >= next_move) {
+          gesture.event.x = alternate ? 40 : 42;
+          gesture.event.y = 30;
+          alternate = !alternate;
+          Require(client->SendPointerEvent(gesture), "download pointer move rejected");
+          next_move = Clock::now() + std::chrono::milliseconds(100);
+        }
+        return false;
+      });
+      Require(download_hover_observed, "download fixture did not receive trusted pointer move");
+      gesture.kind = CefPointerDispatchKind::Click;
+      gesture.button = asciiomium::input::PointerButton::Left;
+      gesture.click_count = 1;
+      gesture.mouse_up = false;
+      gesture.event.modifiers = EVENTFLAG_LEFT_MOUSE_BUTTON;
+      Require(client->SendPointerEvent(gesture), "download pointer press rejected");
+      download_press_observed = PumpUntil(client, [&] {
+        return client->MainTitle() == "PRESS:download";
+      });
+      // Always release the single press, including the missing-ack case.
+      gesture.mouse_up = true;
+      gesture.event.modifiers = 0;
+      Require(client->SendPointerEvent(gesture), "download pointer release rejected");
+      Require(download_press_observed, "download fixture did not receive trusted pointer press");
+      download_click_observed = PumpUntil(client, [&] {
+        return client->MainTitle() == "CLICK:download";
+      });
+      Require(download_click_observed, "download fixture did not receive trusted click");
       const bool allowed = scenario == "download-allow";
       Require(PumpUntil(client, [&] { const auto state = client->Status();
         return allowed ? state.completed_downloads > 0 : state.denied_downloads > 0;
@@ -347,6 +386,9 @@ int Probe(int argc, char** argv, const CefMainArgs& main_args, CefRefPtr<CefApp>
       << ",\"private\":" << (private_mode ? "true" : "false")
       << ",\"profile_cleanup_attempts\":" << profile.cleanup_attempts()
       << ",\"verified_page_transitions\":" << verified_transitions
+      << ",\"download_hover_observed\":" << (download_hover_observed ? "true" : "false")
+      << ",\"download_press_observed\":" << (download_press_observed ? "true" : "false")
+      << ",\"download_click_observed\":" << (download_click_observed ? "true" : "false")
       << ",\"denied_popups\":" << status.denied_popups
       << ",\"denied_permissions\":" << status.denied_permissions
       << ",\"denied_media\":" << status.denied_media

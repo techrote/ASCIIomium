@@ -114,7 +114,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/policies":
             body = (ROOT / "fixtures/runtime/policies.html").read_bytes()
         elif path == "/download-page":
-            body = b'<!doctype html><title>READY:download</title><style>body{margin:0}a{position:absolute;left:10px;top:10px;width:200px;height:50px}</style><a href="/download">Download benign test file</a>'
+            body = b'''<!doctype html><title>INITIAL:download</title>
+<style>body{margin:0;background:#123;color:white}a{display:block;position:absolute;left:10px;top:10px;width:200px;height:50px;background:#cef;color:#123}</style>
+<a id="download-link" href="/download">Download benign test file</a>
+<script>
+const link=document.getElementById('download-link');
+let stage=0;
+link.addEventListener('pointermove',e=>{
+  if(e.isTrusted && stage===0){stage=1;document.title='HOVER:download';}
+});
+link.addEventListener('pointerdown',e=>{
+  if(e.isTrusted && e.button===0 && stage===1){stage=2;document.title='PRESS:download';}
+});
+link.addEventListener('click',e=>{
+  if(!e.isTrusted || e.button!==0 || stage!==2){e.preventDefault();return;}
+  stage=3;document.title='CLICK:download';
+});
+requestAnimationFrame(()=>requestAnimationFrame(()=>{if(stage===0)document.title='READY:download';}));
+</script>'''
         elif path == "/download":
             body = PAYLOAD
         else:
@@ -299,9 +316,19 @@ def main() -> None:
             run("popup-permission-denial", "policies", ["--private"])
             fallback = temp / "chromium-default-downloads"
             fallback.mkdir()
-            run("download-default-denial", "download-deny", ["--private", "--default-download-directory", fallback])
+            before = http.snapshot()["http_requests"].get("/download", 0)
+            denied = run("download-default-denial", "download-deny", ["--private", "--default-download-directory", fallback])
+            denied["download_http_requests"] = http.snapshot()["http_requests"].get("/download", 0) - before
+            assert all(denied["probe"][key] for key in ("download_hover_observed", "download_press_observed", "download_click_observed"))
+            assert denied["probe"]["denied_downloads"] > 0 and denied["probe"]["completed_downloads"] == 0
             assert not any(fallback.rglob("*")), "denied download wrote to Chromium's bounded default destination"
-            run("download-controlled-destination", "download-allow", ["--private", "--downloads", download])
+            before = http.snapshot()["http_requests"].get("/download", 0)
+            allowed = run("download-controlled-destination", "download-allow", ["--private", "--downloads", download])
+            allowed["download_http_requests"] = http.snapshot()["http_requests"].get("/download", 0) - before
+            assert all(allowed["probe"][key] for key in ("download_hover_observed", "download_press_observed", "download_click_observed"))
+            assert allowed["probe"]["completed_downloads"] == 1 and allowed["probe"]["denied_downloads"] == 0
+            assert allowed["download_http_requests"] == 1, "controlled fixture did not issue exactly one download request"
+            save()
             files = sorted(p for p in download.rglob("*") if p.is_file())
             assert len(files) == 1 and files[0].name == "download.bin" and files[0].read_bytes() == PAYLOAD, "download bytes/path do not match controlled destination"
             results.append({"name": "download-byte-integrity", "passed": True, "bytes": len(PAYLOAD), "remote_filename_ignored": True})

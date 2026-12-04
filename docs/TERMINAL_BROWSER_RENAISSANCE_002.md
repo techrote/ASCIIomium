@@ -93,3 +93,8 @@ broader detached integration interface. Actual terminal
 captures, physical startup/restoration, repeated lifecycle, and owner soak
 are not established by this source change. Existing CEF sandbox-disabled
 development posture remains; no public-release claim.
+### Retained adverse runtime evidence
+
+- [47435617581](https://github.com/techrote/ASCIIomium/actions/runs/47435617581) (`acaec103`): Debug and Release 28/28, failed download-default-denial; server recorded no /download request. Archive SHA-256 `45316180ab732346ddd59e90069ccdc680aaaf9239064d62d30344ce984087f9`.
+- [47436219755](https://github.com/techrote/ASCIIomium/actions/runs/47436219755) (`2b68c43`): Debug and Release 28/28, denial passed, controlled destination failed with no download-policy result. Archive SHA-256 `c0ce48ca7c9d6b63ab27a96285f0fd8b8274c6f8080ae4a600d26c6a940b1c78`.
+- Both failures reported clean CEF shutdown, complete private-profile removal and no callback failure. The missing click/dispatch acknowledgement is an evidence gap, not proof of a broken policy or proof of an input race. Added bounded pre-click pointer-move readiness, trusted DOM pointer-down/click acknowledgement, a single actual click, and per-scenario HTTP request deltas; retained the policy, exact bytes, controlled destination and denial/no-write assertions. Fresh exact-head Windows qualification required.
