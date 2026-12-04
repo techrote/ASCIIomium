@@ -1,0 +1,128 @@
+param(
+  [string]$BinaryDirectory = 'build/bin/RELEASE',
+  [string]$OutputDirectory = 'build/telemetry-evidence/spatial-glyphs'
+)
+$ErrorActionPreference = 'Stop'
+$binary = (Resolve-Path $BinaryDirectory).Path
+$exe = Join-Path $binary 'asciiomium_live.exe'
+New-Item -ItemType Directory -Force $OutputDirectory | Out-Null
+$output = (Resolve-Path $OutputDirectory).Path
+$revision = (git rev-parse HEAD).Trim()
+if ($LASTEXITCODE -ne 0) { throw 'Cannot determine glyph benchmark source' }
+$tree = (git rev-parse 'HEAD^{tree}').Trim()
+if ($LASTEXITCODE -ne 0) { throw 'Cannot determine glyph benchmark tree' }
+$fixtureHash = (Get-FileHash -Algorithm SHA256 'fixtures/web/MANIFEST.json').Hash.ToLowerInvariant()
+$strictUtf8 = [System.Text.UTF8Encoding]::new($false, $true)
+$cases = @(
+  @{ Fixture='flat-ui'; Fps=20; Seconds=3 },
+  @{ Fixture='raster-imagery'; Fps=20; Seconds=3 },
+  @{ Fixture='motion-scroll'; Fps=20; Seconds=5 },
+  @{ Fixture='motion-scroll'; Fps=30; Seconds=5 },
+  @{ Fixture='motion-scroll'; Fps=60; Seconds=5 }
+)
+$encoders = @{ halfblock='halfblock-u2580'; quadrant='quadrant-2x2'; braille='braille-2x4' }
+$results = [System.Collections.Generic.List[object]]::new()
+$summaryPath = Join-Path $output 'summary.json'
+# Write an incomplete checkpoint before the first run and after each success.
+# A failed run retains previous observations, native logs and any partial files.
+function Write-Summary([string]$status, [string]$failure = '') {
+  [ordered]@{
+    schema = 'asciiomium-spatial-glyph-qualification-v1'
+    source_revision = $revision
+    source_tree = $tree
+    configuration = Split-Path $binary -Leaf
+    status = $status
+    failure = $failure
+    expected_cases = 15
+    completed_cases = $results.Count
+    observation_scope = 'Separate real CEF headless runs; full and differential byte comparisons are paired within each run, not across glyph modes. Caps are requested caps, not displayed FPS.'
+    svg_scope = 'Ideal binary mask coverage; not measured font coverage or physical terminal capture.'
+    cases = $results.ToArray()
+  } | ConvertTo-Json -Depth 16 | Set-Content -Encoding utf8 $summaryPath
+}
+Write-Summary 'incomplete'
+try {
+  foreach ($case in $cases) {
+    foreach ($mode in @('halfblock','quadrant','braille')) {
+      $name = "$($case.Fixture)-$($case.Fps)-$mode"
+      $report = Join-Path $output "$name.json"
+      $svg = Join-Path $output "$name.svg"
+      $vt = Join-Path $output "$name.vt"
+      $log = Join-Path $output "$name.log"
+      $arguments = @('--private','--fixture',$case.Fixture,'--glyph',$mode,
+        '--width','640','--height','360','--columns','160','--rows','50',
+        '--fps',"$($case.Fps)",'--cef-fps','60','--colors','1024',
+        '--filter','box','--fit','contain','--benchmark',"$($case.Seconds)s",
+        '--emitter','differential','--compare-emitter','--telemetry','on',
+        '--no-terminal','--quiet','--report',$report,'--evidence-svg',$svg,'--vt-output',$vt)
+      if ($case.Fixture -ne 'motion-scroll') { $arguments += '--freeze' }
+      & $exe @arguments > $log 2>&1
+      if ($LASTEXITCODE -ne 0) { throw "CEF glyph case failed: $name; exit=$LASTEXITCODE" }
+      $legacy = Get-Content -Raw $report | ConvertFrom-Json
+      $data = $legacy.telemetry
+      if ($legacy.schema -ne 'asciiomium-live-v1' -or $data.schema -ne 'asciiomium-runtime-telemetry-v1') { throw "Wrong schema: $name" }
+      if (-not $legacy.load.complete -or $legacy.load.error_code -ne 0 -or -not $legacy.runtime.closed_cleanly -or -not $data.measurement.completed_normally) { throw "Load/close failed: $name" }
+      if ($legacy.browser.profile_mode -ne 'private' -or -not $legacy.browser.profile_cleanup -or -not $legacy.private_supervisor.profile_removed) { throw "Private profile not cleaned: $name" }
+      if ($data.identity.source_revision -ne $revision -or $data.identity.source_tree -ne $tree -or $data.identity.source_dirty -or -not $data.identity.cef_headers_match_runtime) { throw "Source/CEF identity mismatch: $name" }
+      if ($data.configuration.fixture_manifest_sha256 -ne $fixtureHash -or $data.configuration.fixture_id -ne $case.Fixture) { throw "Fixture identity mismatch: $name" }
+      if ($legacy.renderer.glyph_encoder -ne $encoders[$mode] -or $data.configuration.glyph_encoder -ne $encoders[$mode]) { throw "Encoder identity mismatch: $name" }
+      if ($data.configuration.terminal_columns -ne 160 -or $data.configuration.terminal_rows -ne 50 -or $data.configuration.frame_cap_fps -ne $case.Fps -or $data.configuration.color_mode -ne '1024' -or $data.configuration.emitter -ne 'differential' -or $data.configuration.sampling_filter -ne 'box' -or $data.configuration.fit_mode -ne 'contain') { throw "Configuration mismatch: $name" }
+      if ($data.measurement.exit_reason -ne 'duration' -or $data.measurement.requested_duration_ms -ne ($case.Seconds * 1000) -or $data.measurement.wall_seconds -lt $case.Seconds) { throw "Duration mismatch: $name" }
+      if ($data.output.rendered_frames -lt 1 -or -not $data.output.frame_accounting_consistent -or $data.output.full_reconstructions -lt 1 -or $data.timing.conversion.sample_count -ne $data.output.rendered_frames) { throw "Frame accounting invalid: $name" }
+      if ($case.Fixture -eq 'motion-scroll' -and $data.output.rendered_frames -lt 2) { throw "No animated presentation progression: $name" }
+      if ($null -ne $data.output.bytes_written_to_terminal -or $null -ne $data.timing.terminal_write) { throw "Invented physical terminal activity: $name" }
+      if ($data.output.same_frame_full_bytes -le 0 -or $data.output.same_frame_differential_bytes -ne $data.output.bytes_serialized -or $null -eq $data.output.same_frame_differential_to_full_ratio) { throw "Paired output accounting failed: $name" }
+      # Parse the actual evidence, not just a file extension. Headless mode
+      # contains no command overlay. Each ideal SVG lattice must cover every cell.
+      [xml]$image = Get-Content -Raw $svg
+      $subregions = @{ halfblock=2; quadrant=4; braille=8 }
+      if ($image.DocumentElement.LocalName -ne 'svg' -or $image.DocumentElement.GetAttribute('viewBox') -ne '0 0 640 400') { throw "SVG geometry invalid: $name" }
+      $rects = $image.DocumentElement.GetElementsByTagName('rect')
+      if ($rects.Count -ne (1 + 160 * 50 * $subregions[$mode])) { throw "SVG coverage count invalid: $name" }
+      $vtText = $strictUtf8.GetString([System.IO.File]::ReadAllBytes($vt))
+      if (-not $vtText.StartsWith([string][char]27 + '[H')) { throw "VT snapshot is not a standalone frame: $name" }
+      # Distinct non-baseline glyph observations are retained, not used as
+      # a font-coverage assertion. A static page can legitimately be flat.
+      $nonBaseline = switch ($mode) {
+        'quadrant' { [regex]::Matches($vtText,'[\u2584\u2588\u258C\u2590\u2596-\u259F]').Count }
+        'braille' { [regex]::Matches($vtText,'[\u2801-\u28FF]').Count }
+        default { 0 }
+      }
+      $results.Add([ordered]@{
+        case=$name
+        fixture=$case.Fixture
+        glyph=$mode
+        requested_fps=$case.Fps
+        wall_seconds=$data.measurement.wall_seconds
+        rendered_frames=$data.output.rendered_frames
+        rendered_fps=$data.output.rendered_fps
+        emitted_fps=$data.output.emitted_fps
+        coalesced_generations=$data.source.coalesced_generations
+        conversion=$data.timing.conversion
+        planning=$data.timing.diff_planning
+        serialization=$data.timing.selected_serialization
+        process=$data.process
+        paired_full_bytes=$data.output.same_frame_full_bytes
+        paired_differential_bytes=$data.output.same_frame_differential_bytes
+        differential_to_full_ratio=$data.output.same_frame_differential_to_full_ratio
+        final_nonbaseline_glyph_count=$nonBaseline
+        report_sha256=(Get-FileHash -Algorithm SHA256 $report).Hash.ToLowerInvariant()
+        svg_sha256=(Get-FileHash -Algorithm SHA256 $svg).Hash.ToLowerInvariant()
+        vt_sha256=(Get-FileHash -Algorithm SHA256 $vt).Hash.ToLowerInvariant()
+      })
+      Write-Summary 'incomplete'
+    }
+  }
+  foreach ($mode in @('quadrant','braille')) {
+    if (-not ($results | Where-Object { $_.glyph -eq $mode -and $_.final_nonbaseline_glyph_count -gt 0 })) {
+      throw "No nonbaseline glyph observed across corpus: $mode"
+    }
+  }
+  & $exe --glyph invalid --no-terminal --benchmark 3s > (Join-Path $output 'invalid-glyph.log') 2>&1
+  if ($LASTEXITCODE -ne 2) { throw 'Invalid glyph CLI option was accepted' }
+  Write-Summary 'pass'
+} catch {
+  Write-Summary 'fail' $_.Exception.Message
+  throw
+}
+exit 0

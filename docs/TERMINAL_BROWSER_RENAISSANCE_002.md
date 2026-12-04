@@ -22,6 +22,15 @@ not globally optimal in the final palette.
 
 ## Reproduction matrix (not run at authoring)
 
+The additive `tools/verify_spatial_glyphs.ps1` protocol is invoked by the
+existing telemetry qualification after its original assertions. It runs
+15 source-matched private CEF cases (3 glyph modes; two static fixtures
+at 20 FPS, motion at 20/30/60 FPS), retains partial failure checkpoints,
+validates actual SVG/VT evidence, and records paired emitter and conversion
+observations without conflating requested cap with physical refresh.
+These are short 3–5 s qualification windows; the longer owner matrix below
+remains required.
+
 For each glyph mode (halfblock, quadrant, braille), run private local
 flat-ui, raster-imagery and motion-scroll with identical 640x360 source,
 160x50 cells, box/contain, 1024 colours, CEF 60, 20/30/60 output caps,

@@ -114,6 +114,10 @@ foreach ($arguments in @(
 } | ConvertTo-Json -Depth 16 | Set-Content -Encoding utf8 (Join-Path $output 'summary.json')
 $summaries | ForEach-Object { [pscustomobject]$_ } |
   Format-Table case, rendered_frames, emitted_frames, bytes_per_second, differential_to_full_ratio
+# New renderer qualification is additive: every inherited telemetry assertion
+# and invalid-CLI control above must already have completed.
+& (Join-Path $PSScriptRoot 'verify_spatial_glyphs.ps1') -BinaryDirectory $binary -OutputDirectory (Join-Path $output 'spatial-glyphs')
+if ($LASTEXITCODE -ne 0) { throw 'Spatial glyph qualification failed' }
 # The last native command intentionally returned 2 for invalid CLI options.
 # Signal success only after every assertion and evidence write has completed.
 exit 0
