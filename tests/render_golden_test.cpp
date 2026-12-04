@@ -255,6 +255,91 @@ void TestHardBoundsAndDeterminism() {
   Expect(threw, "out-of-bounds at() must throw");
 }
 
+void TestSpatialGlyphModes() {
+  using namespace asciiomium::render;
+  using asciiomium::geometry::ViewportConfig;
+  using asciiomium::geometry::ViewportTransform;
+  GlyphMode parsed = GlyphMode::HalfBlock;
+  Expect(TryParseGlyphMode("quadrant", &parsed) && parsed == GlyphMode::Quadrant,
+         "quadrant parser");
+  Expect(!TryParseGlyphMode("bad", &parsed) && parsed == GlyphMode::Quadrant,
+         "invalid parser preserves value");
+  Expect(!TryParseGlyphMode("braille", nullptr), "null parser target");
+  const Rgb8 a{11, 23, 41}, b{247, 212, 171};
+  // Independent row-major Unicode mapping oracle, including every mask.
+  constexpr char32_t quadrant[16] = {
+      U' ', 0x2598, 0x259d, 0x2580, 0x2596, 0x258c, 0x259e, 0x259b,
+      0x2597, 0x259a, 0x2590, 0x259c, 0x2584, 0x2599, 0x259f, 0x2588};
+  constexpr unsigned braille[8] = {1, 8, 2, 16, 4, 32, 64, 128};
+  for (const auto mode : {GlyphMode::Quadrant, GlyphMode::Braille}) {
+    const int rows = mode == GlyphMode::Quadrant ? 2 : 4;
+    const unsigned full = (1u << (rows * 2)) - 1;
+    const auto transform = ViewportTransform::Create({1, 1, 0, 2, rows, 0.5, FitMode::Stretch});
+    for (unsigned mask = 0; mask <= full; ++mask) {
+      std::vector<std::uint8_t> bytes;
+      for (int i = 0; i < rows * 2; ++i) {
+        const auto p = (mask & (1u << i)) ? a : b;
+        bytes.insert(bytes.end(), {p.r, p.g, p.b, 255});
+      }
+      const ImageBuffer image(2, rows, std::move(bytes));
+      RenderConfig config;
+      config.filter = SamplingFilter::BoxAverage;
+      const auto result = RenderGlyphs(image.view(), transform, mode, config);
+      Expect(result == RenderGlyphs(image.view(), transform, mode, config), "spatial determinism");
+      const auto& cell = result.at(0, 0);
+      unsigned actual = 0;
+      if (cell.glyph != U' ') {
+        if (mode == GlyphMode::Quadrant) {
+          bool found = false;
+          for (unsigned k = 0; k < 16; ++k) {
+            if (cell.glyph == quadrant[k]) { actual = k; found = true; break; }
+          }
+          Expect(found, "known quadrant");
+        } else {
+          Expect(cell.glyph >= 0x2800 && cell.glyph <= 0x28ff, "known Braille");
+          const unsigned dots = static_cast<unsigned>(cell.glyph - 0x2800);
+          for (unsigned i = 0; i < 8; ++i)
+            if (dots & braille[i]) actual |= 1u << i;
+        }
+      }
+      Expect(DecodeSpatialGlyph(cell.glyph, mode) == static_cast<int>(actual), "SVG mask decoder");
+      for (int i = 0; i < rows * 2; ++i) {
+        ExpectColor((actual & (1u << i)) ? cell.foreground : cell.background,
+                    (mask & (1u << i)) ? a : b, "two-colour reconstruction");
+      }
+      Expect(RenderGlyphs(image.view(), transform, GlyphMode::HalfBlock, config) ==
+             RenderHalfBlock(image.view(), transform, config), "halfblock exact delegation");
+    }
+  }
+
+  const auto solid = MakeImage(1, 1, {{200, 100, 50, 0}});
+  RenderConfig config;
+  config.alpha_background = {11, 22, 33};
+  const auto reserved = ViewportTransform::Create({2, 3, 1, 1, 1, 0.5, FitMode::Contain});
+  const auto result = RenderGlyphs(solid.view(), reserved, GlyphMode::Braille, config);
+  for (const auto& cell : result.cells()) {
+    Expect(cell.glyph == U' ', "transparent/reserved blank");
+    ExpectColor(cell.background, config.alpha_background, "transparent/reserved colour");
+  }
+
+  const std::vector<std::uint8_t> bgra{
+      0,0,255,255, 255,0,0,255, 255,0,0,255, 0,0,255,255};
+  const ImageView view{bgra.data(), 2, 2, 8, PixelFormat::BGRA8};
+  const auto transform = ViewportTransform::Create({1, 1, 0, 2, 2, 0.5, FitMode::Stretch});
+  ModeQuantizer indexed(ColorMode::Indexed16);
+  config.quantizer = &indexed;
+  config.filter = SamplingFilter::Nearest;
+  const auto cell = RenderGlyphs(view, transform, GlyphMode::Quadrant, config).at(0,0);
+  Expect(cell.foreground.is_indexed() && cell.background.is_indexed(), "indexed metadata");
+  const unsigned mask = static_cast<unsigned>(DecodeSpatialGlyph(cell.glyph, GlyphMode::Quadrant));
+  ExpectColor((mask & 1) ? cell.foreground : cell.background, {255,0,0}, "BGRA red");
+  ExpectColor((mask & 2) ? cell.foreground : cell.background, {0,0,255}, "BGRA blue");
+  bool threw = false;
+  try { (void)RenderGlyphs(solid.view(), transform, GlyphMode::Quadrant); }
+  catch (const std::invalid_argument&) { threw = true; }
+  Expect(threw, "mismatched geometry rejected");
+}
+
 }  // namespace
 
 int main() {
@@ -269,6 +354,7 @@ int main() {
     TestQuantizerInterface();
     TestIndexedModeDoesNotChangeGlyphGeometry();
     TestHardBoundsAndDeterminism();
+    TestSpatialGlyphModes();
   } catch (const std::exception& error) {
     std::cerr << "render golden test failed: " << error.what() << '\n';
     return 1;

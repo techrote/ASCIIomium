@@ -92,6 +92,7 @@ struct Options {
       asciiomium::render::ColorMode::Rgb1024;
   asciiomium::render::SamplingFilter filter =
       asciiomium::render::SamplingFilter::BoxAverage;
+  asciiomium::render::GlyphMode glyph_mode = asciiomium::render::GlyphMode::HalfBlock;
   std::filesystem::path report;
   std::filesystem::path evidence_svg;
   std::filesystem::path vt_output;
@@ -249,6 +250,7 @@ void PrintUsage() {
       << "  --fps N                 terminal max FPS, 1..60 (default 20; useful 10/15/20/30)\n"
       << "  --cef-fps N             CEF windowless frame-rate cap, 1..60 (default 60)\n"
       << "  --colors MODE           true|16|256|512|1024 (default 1024)\n"
+      << "  --glyph MODE            halfblock|quadrant|braille (default halfblock)\n"
       << "  --filter MODE           box|nearest (default box)\n"
       << "  --fit MODE              contain|stretch (default contain)\n"
       << "  --cell-aspect RATIO     cell width/height, 0.05..4 (default 0.5)\n"
@@ -265,7 +267,7 @@ void PrintUsage() {
       << "  --no-terminal           serialize frames without acquiring a console (CI/benchmark)\n"
       << "  --columns N --rows N    logical target for --no-terminal (default 120x40)\n"
       << "  --report FILE.json      write live-run metrics\n"
-      << "  --evidence-svg FILE     write the final logical half-block frame as SVG\n"
+      << "  --evidence-svg FILE     write ideal logical glyph coverage as SVG\n"
       << "  --vt-output FILE        write the final full-frame VT payload verbatim\n"
       << "  --input-debug           log raw/decoded/CEF keyboard and pointer events\n"
       << "  --input-script TEXT     inject UTF-8 bytes through the parser (CI/test aid)\n"
@@ -358,6 +360,9 @@ bool ParseArgs(int argc, char** argv, Options* options) {
                                                  &options->color_mode)) {
         return false;
       }
+      ++i;
+    } else if (arg == "--glyph") {
+      if (i + 1 >= argc || !asciiomium::render::TryParseGlyphMode(argv[i + 1], &options->glyph_mode)) return false;
       ++i;
     } else if (arg == "--filter") {
       if (i + 1 >= argc || !ParseFilter(argv[i + 1], &options->filter)) {
@@ -546,7 +551,8 @@ void WriteBinaryFile(const std::filesystem::path& path, std::string_view bytes) 
 }
 
 void WriteTerminalFrameSvg(const std::filesystem::path& path,
-                           const asciiomium::render::TerminalFrame& frame) {
+                           const asciiomium::render::TerminalFrame& frame,
+                           asciiomium::render::GlyphMode mode) {
   if (frame.columns() <= 0 || frame.rows() <= 0) {
     throw std::invalid_argument("cannot write SVG for empty terminal frame");
   }
@@ -565,9 +571,9 @@ void WriteTerminalFrameSvg(const std::filesystem::path& path,
       << height << "\" shape-rendering=\"crispEdges\">\n";
   out << "<rect width=\"100%\" height=\"100%\" fill=\"black\"/>\n";
 
-  auto rect = [&](int x, int y, const asciiomium::render::Rgb8& rgb) {
+  auto rect = [&](int x, int y, int w, int h, const asciiomium::render::Rgb8& rgb) {
     out << "<rect x=\"" << x << "\" y=\"" << y
-        << "\" width=\"4\" height=\"4\" fill=\"rgb("
+        << "\" width=\"" << w << "\" height=\"" << h << "\" fill=\"rgb("
         << static_cast<unsigned>(rgb.r) << ','
         << static_cast<unsigned>(rgb.g) << ','
         << static_cast<unsigned>(rgb.b) << ")\"/>\n";
@@ -578,8 +584,30 @@ void WriteTerminalFrameSvg(const std::filesystem::path& path,
       const auto& cell = frame.at(column, row);
       const int x = column * kCellWidth;
       const int y = row * kCellHeight;
-      rect(x, y, cell.foreground.rgb);
-      rect(x, y + kCellHeight / 2, cell.background.rgb);
+      using asciiomium::render::GlyphMode;
+      const int mask = asciiomium::render::DecodeSpatialGlyph(cell.glyph, mode);
+      if (mode == GlyphMode::HalfBlock && cell.glyph == asciiomium::render::kUpperHalfBlock) {
+        rect(x, y, 4, 4, cell.foreground.rgb);
+        rect(x, y + 4, 4, 4, cell.background.rgb);
+      } else if (mask >= 0) {
+        const int subrows = mode == GlyphMode::Braille ? 4 : 2;
+        const int h = kCellHeight / subrows;
+        for (int sy = 0; sy < subrows; ++sy) {
+          for (int sx = 0; sx < 2; ++sx) {
+            const bool fg = (mask & (1 << (sy * 2 + sx))) != 0;
+            rect(x + sx * 2, y + sy * h, 2, h,
+                 fg ? cell.foreground.rgb : cell.background.rgb);
+          }
+        }
+      } else {
+        // Command overlay uses safe ASCII; do not invent half-block colours.
+        rect(x, y, 4, 8, cell.background.rgb);
+        const auto rgb = cell.foreground.rgb;
+        out << "<text x=\"" << x << "\" y=\"" << y + 7
+            << "\" font-size=\"7\" font-family=\"monospace\" fill=\"rgb("
+            << unsigned(rgb.r) << ',' << unsigned(rgb.g) << ',' << unsigned(rgb.b)
+            << ")\">&#" << static_cast<unsigned>(cell.glyph) << ";</text>\n";
+      }
     }
   }
   out << "</svg>\n";
@@ -621,6 +649,7 @@ asciiomium::runtime::TelemetryReport MakeTelemetryReport(
       build.cef_runtime_matches_headers, build.fixture_manifest_sha256};
   auto& config = report.config;
   if (options.url.empty()) config.fixture_id = options.fixture;
+  config.glyph_encoder = asciiomium::render::GlyphModeName(options.glyph_mode);
   config.colors = asciiomium::render::ColorModeName(options.color_mode);
   config.sampling = FilterName(options.filter);
   config.fit = asciiomium::geometry::FitModeName(options.fit_mode);
@@ -751,7 +780,8 @@ void WriteReport(const std::filesystem::path& path,
       << ",\"popup_visible\":"
       << (evidence.source_state.popup_visible ? "true" : "false")
       << ",\"observed_view_paints_per_second\":" << source_fps << "},\n"
-      << "  \"renderer\":{\"glyph_encoder\":\"halfblock-u2580\""
+      << "  \"renderer\":{\"glyph_encoder\":\""
+      << asciiomium::render::GlyphModeName(options.glyph_mode) << "\""
       << ",\"color_mode\":\""
       << asciiomium::render::ColorModeName(options.color_mode)
       << "\",\"sampling_filter\":\"" << FilterName(options.filter)
@@ -1484,8 +1514,8 @@ int BrowserProcessMain(const Options& options, const CefMainArgs& main_args,
           composed.bgra.data(), composed.width, composed.height,
           static_cast<std::size_t>(composed.width) * 4u,
           asciiomium::render::PixelFormat::BGRA8};
-      auto terminal_frame = asciiomium::render::RenderHalfBlock(
-          source_view, *viewport_snapshot.transform, render_config);
+      auto terminal_frame = asciiomium::render::RenderGlyphs(
+          source_view, *viewport_snapshot.transform, options.glyph_mode, render_config);
       if (options.terminal_output && (show_status || commands.active())) {
         // Transient, one-row overlay: no viewport reservation or altered mouse
         // coordinate transform. Pointer events are consumed during command entry.
@@ -1698,7 +1728,7 @@ int BrowserProcessMain(const Options& options, const CefMainArgs& main_args,
 
   try {
     if (!options.evidence_svg.empty() && have_terminal_frame) {
-      WriteTerminalFrameSvg(options.evidence_svg, last_terminal_frame);
+      WriteTerminalFrameSvg(options.evidence_svg, last_terminal_frame, options.glyph_mode);
     }
     if (!options.vt_output.empty() && have_terminal_frame) {
       // A final delta alone is not replayable. This evidence artifact always

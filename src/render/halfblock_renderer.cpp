@@ -1,6 +1,8 @@
 #include "render/halfblock_renderer.h"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <limits>
@@ -245,6 +247,174 @@ TerminalFrame RenderHalfBlock(
     }
   }
 
+  return TerminalFrame(target.columns, target.rows, std::move(cells));
+}
+
+namespace {
+
+// Unicode quadrant block masks use row-major bit order TL, TR, BL, BR.
+// Braille's Unicode dots use a different bit order.
+constexpr std::array<char32_t, 16> kQuadrantGlyphs{
+    U' ', U'\u2598', U'\u259D', U'\u2580',
+    U'\u2596', U'\u258C', U'\u259E', U'\u259B',
+    U'\u2597', U'\u259A', U'\u2590', U'\u259C',
+    U'\u2584', U'\u2599', U'\u259F', U'\u2588'};
+constexpr std::array<unsigned, 8> kBrailleBits{1, 8, 2, 16, 4, 32, 64, 128};
+
+char32_t EncodeSpatialGlyph(unsigned mask, GlyphMode mode) noexcept {
+  if (mask == 0) return U' ';
+  if (mode == GlyphMode::Quadrant) return kQuadrantGlyphs[mask];
+  unsigned dots = 0;
+  for (unsigned i = 0; i < kBrailleBits.size(); ++i) {
+    if (mask & (1u << i)) dots |= kBrailleBits[i];
+  }
+  return static_cast<char32_t>(0x2800u + dots);
+}
+
+struct Sum {
+  unsigned r = 0, g = 0, b = 0, count = 0;
+  void Add(Rgb8 p) noexcept { r += p.r; g += p.g; b += p.b; ++count; }
+  Rgb8 Mean() const noexcept {
+    if (!count) return {};
+    return {static_cast<std::uint8_t>((r + count / 2) / count),
+            static_cast<std::uint8_t>((g + count / 2) / count),
+            static_cast<std::uint8_t>((b + count / 2) / count)};
+  }
+};
+
+unsigned Error(Rgb8 a, Rgb8 b) noexcept {
+  const int r = int(a.r) - int(b.r);
+  const int g = int(a.g) - int(b.g);
+  const int blue = int(a.b) - int(b.b);
+  // Cheap contrast-weighted encoded-RGB proxy, not a calibrated Delta E.
+  return static_cast<unsigned>(2 * r * r + 4 * g * g + blue * blue);
+}
+
+TerminalCell FitSpatial(const std::array<Rgb8, 8>& samples, unsigned n,
+                        GlyphMode mode, const ColorQuantizer& quantizer) {
+  const unsigned full = (1u << n) - 1u;
+  Sum total;
+  for (unsigned i = 0; i < n; ++i) total.Add(samples[i]);
+  Rgb8 bg = total.Mean(), fg = bg;
+  unsigned best = 0, best_cost = 0;
+  for (unsigned i = 0; i < n; ++i) best_cost += Error(samples[i], bg);
+
+  // Exhaustive complementary binary partitions (8 or 128 incl. flat).
+  // Evaluate unquantised rounded centroids; quantise only the selected pair.
+  // Fixed iteration order resolves ties; no frame-history dependence.
+  if (best_cost != 0) {
+    for (unsigned mask = 1; mask <= (full >> 1); ++mask) {
+      Sum a;
+      for (unsigned bits = mask; bits; bits &= bits - 1) {
+        a.Add(samples[std::countr_zero(bits)]);
+      }
+      const Sum b{total.r - a.r, total.g - a.g, total.b - a.b,
+                  total.count - a.count};
+      const auto p = a.Mean(), q = b.Mean();
+      unsigned cost = 0;
+      for (unsigned i = 0; i < n && cost < best_cost; ++i) {
+        cost += Error(samples[i], (mask & (1u << i)) ? p : q);
+      }
+      if (cost < best_cost) {
+        best_cost = cost;
+        best = mask;
+        fg = p;
+        bg = q;
+        if (cost == 0) break;
+      }
+    }
+  }
+
+  // Prefer the smaller foreground mask: particularly useful for sparse
+  // Braille dots, whose real ink coverage is font-dependent.
+  if (std::popcount(best) > static_cast<int>(n / 2)) {
+    best ^= full;
+    std::swap(fg, bg);
+  }
+  const auto qfg = quantizer.Quantize(fg);
+  const auto qbg = quantizer.Quantize(bg);
+  if (best == 0 || qfg == qbg) return {U' ', qbg, qbg};
+  return {EncodeSpatialGlyph(best, mode), qfg, qbg};
+}
+
+}  // namespace
+
+std::string_view GlyphModeName(GlyphMode mode) noexcept {
+  switch (mode) {
+    case GlyphMode::HalfBlock: return "halfblock-u2580";
+    case GlyphMode::Quadrant: return "quadrant-2x2";
+    case GlyphMode::Braille: return "braille-2x4";
+  }
+  return "unknown";
+}
+
+bool TryParseGlyphMode(std::string_view text, GlyphMode* mode) noexcept {
+  if (!mode) return false;
+  if (text == "halfblock") *mode = GlyphMode::HalfBlock;
+  else if (text == "quadrant") *mode = GlyphMode::Quadrant;
+  else if (text == "braille") *mode = GlyphMode::Braille;
+  else return false;
+  return true;
+}
+
+int DecodeSpatialGlyph(char32_t glyph, GlyphMode mode) noexcept {
+  if (glyph == U' ') return 0;
+  if (mode == GlyphMode::Quadrant) {
+    for (unsigned i = 0; i < kQuadrantGlyphs.size(); ++i) {
+      if (kQuadrantGlyphs[i] == glyph) return static_cast<int>(i);
+    }
+  } else if (mode == GlyphMode::Braille && glyph >= 0x2800 && glyph <= 0x28ff) {
+    const auto dots = static_cast<unsigned>(glyph - 0x2800);
+    unsigned mask = 0;
+    for (unsigned i = 0; i < kBrailleBits.size(); ++i) {
+      if (dots & kBrailleBits[i]) mask |= 1u << i;
+    }
+    return static_cast<int>(mask);
+  } else if (mode == GlyphMode::HalfBlock && glyph == kUpperHalfBlock) {
+    return 3;
+  }
+  return -1;
+}
+
+TerminalFrame RenderGlyphs(
+    ImageView source, const asciiomium::geometry::ViewportTransform& transform,
+    GlyphMode mode, const RenderConfig& config) {
+  if (mode == GlyphMode::HalfBlock) return RenderHalfBlock(source, transform, config);
+  if (mode != GlyphMode::Quadrant && mode != GlyphMode::Braille)
+    throw std::invalid_argument("invalid glyph mode");
+  if (!source.valid() || source.width != transform.browser_width() ||
+      source.height != transform.browser_height())
+    throw std::invalid_argument("source does not match authoritative viewport");
+
+  const int subrows = mode == GlyphMode::Braille ? 4 : 2;
+  const double ys = subrows / 2.0;
+  const auto& old = transform.content_sample_rect();
+  const asciiomium::geometry::RectD content{
+      old.x * 2, old.y * ys, old.width * 2, old.height * ys};
+  const RenderTarget target{transform.terminal_columns(), transform.terminal_rows()};
+  static const ModeQuantizer truecolor(ColorMode::TrueColor);
+  const ColorQuantizer& quantizer = config.quantizer ? *config.quantizer : truecolor;
+  const auto blank = quantizer.Quantize(config.alpha_background);
+  std::vector<TerminalCell> cells;
+  cells.reserve(CheckedCellCount(target));
+  for (int row = 0; row < target.rows; ++row) {
+    for (int col = 0; col < target.columns; ++col) {
+      if (row < transform.reserved_rows()) {
+        cells.push_back({U' ', blank, blank});
+        continue;
+      }
+      std::array<Rgb8, 8> samples{};
+      for (int y = 0; y < subrows; ++y) {
+        for (int x = 0; x < 2; ++x) {
+          samples[static_cast<unsigned>(2 * y + x)] = Sample(
+              source, content, col * 2 + x,
+              (row - transform.reserved_rows()) * subrows + y, config);
+        }
+      }
+      cells.push_back(FitSpatial(samples, static_cast<unsigned>(2 * subrows),
+                                 mode, quantizer));
+    }
+  }
   return TerminalFrame(target.columns, target.rows, std::move(cells));
 }
 

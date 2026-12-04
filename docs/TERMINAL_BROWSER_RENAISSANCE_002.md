@@ -1,0 +1,45 @@
+# Terminal browser renaissance 002 — increment 1 (Draft/HOLD)
+
+Base: 4a274de57f21a5b7985aabd27814f14b1b4706a9. The P0 integration #45 merged the five historical donors.
+#42, #43 and the final #44 are ancestors of main. Historical P0 source
+a5b8eb9b7b1e7a3e32069393b1d75cd4cfd929de passed Windows run 43601392879,
+28/28 Debug and Release and ten shutdown variants; accepted merge source
+54ae4c52c3d9055c73e20621a265d71c79e8327b passed push run 45124800724.
+Do not confuse the older before-created 0xC0000005 in run 41607422994
+with a current-source reproduction. Preserve that run and all negative evidence.
+This increment does not modify CEF lifecycle, input, sandbox, or permissions.
+
+Implementation: optional quadrant and Braille masks with exact complementary
+partition search over ideal samples, common geometry and quantisation,
+unchanged half-block reference, CLI selection, encoder-labelled legacy and
+canonical reports, idealized SVG mask coverage, and exhaustive synthetic
+two-colour mask reconstruction tests in the existing render golden target.
+A uniform cell is emitted as a space in the new modes only.
+Bounded per-cell work: up to 7 or 127 nontrivial partitions, no queued frames,
+no per-cell persistent storage, and no font-dependent assumptions.
+The quantiser is applied after mask fitting, so indexed/quantised fitting is
+not globally optimal in the final palette.
+
+## Reproduction matrix (not run at authoring)
+
+For each glyph mode (halfblock, quadrant, braille), run private local
+flat-ui, raster-imagery and motion-scroll with identical 640x360 source,
+160x50 cells, box/contain, 1024 colours, CEF 60, 20/30/60 output caps,
+and 30-second bounded measurements. Compare full vs differential using
+--compare-emitter; record source identities and final SVG/VT payload.
+Example (from extracted portable package):
+
+    .\browse.cmd --private --fixture motion-scroll --glyph quadrant --no-terminal --width 640 --height 360 --columns 160 --rows 50 --fps 30 --cef-fps 60 --colors 1024 --emitter differential --compare-emitter --benchmark 30s --report quadrant-motion.json --evidence-svg quadrant-motion.svg --vt-output quadrant-motion.vt
+
+Repeat in physical Windows Terminal with --no-terminal/--columns/--rows
+removed, record actual terminal geometry and display observations separately.
+Headless bytes are serialized bytes, not console write throughput or display FPS.
+Existing Windows workflow must pass the native golden tests, CEF lifecycle,
+and clean extraction at exact new source before an owner candidate is admitted.
+
+Open work: font atlas and perceptual colour/contrast modelling, temporal
+coherence, incremental sampling/damage propagation, browsing controls,
+multimedia fixtures and a detached integration interface. Actual terminal
+captures, physical startup/restoration, repeated lifecycle, and owner soak
+are not established by this source change. Existing CEF sandbox-disabled
+development posture remains; no public-release claim.

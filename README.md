@@ -104,6 +104,30 @@ For deterministic CI/benchmark runs, `--no-terminal` executes the same CEF → p
 
 See [`docs/LIVE_PIPELINE.md`](docs/LIVE_PIPELINE.md) for scheduling, popup composition, diagnostics and shutdown contracts.
 
+### Experimental spatial glyph modes
+
+The default `--glyph halfblock` delegates to the unchanged deterministic
+half-block renderer. Opt into `--glyph quadrant` (2×2) or `--glyph braille`
+(2×4) for pixel-derived binary masks and two colours per terminal cell.
+Both share the browser/input viewport, sampling, colour quantiser, popup
+composition, and full/differential emitters. No DOM or browser policy changes.
+
+Suggested local-fixture comparisons (not validated performance presets):
+
+```powershell
+.\browse.cmd --private --fixture flat-ui --glyph quadrant --colors true --emitter differential
+.\browse.cmd --private --fixture motion-scroll --glyph braille --colors 1024 --emitter differential
+.\browse.cmd --private --fixture raster-imagery --glyph halfblock --colors true
+```
+
+Spatial masks minimize a contrast-weighted encoded-RGB two-centroid error
+before colour quantisation, with deterministic ties and a preference for a
+smaller foreground mask. This is not calibrated perceptual colour or
+font-atlas fitting. Braille has font-dependent dot coverage; SVG evidence
+is an idealized logical reconstruction, not a physical terminal capture.
+Reports identify the actual encoder. Real terminal readability, throughput
+and font coverage require qualification on the target Windows Terminal.
+
 ### Differential output (opt-in)
 
 `--emitter differential` emits changed terminal-cell runs using cursor/SGR/glyph
