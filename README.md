@@ -128,6 +128,21 @@ is an idealized logical reconstruction, not a physical terminal capture.
 Reports identify the actual encoder. Real terminal readability, throughput
 and font coverage require qualification on the target Windows Terminal.
 
+### Exact incremental glyph rendering (opt-in)
+
+`--incremental` compares successive composed source snapshots in 32x32
+pixel tiles and recomputes only conservatively affected terminal cells.
+The original full renderer remains the reference and default. Add
+`--verify-incremental` for a per-frame full-reference equality check
+(includes extra conversion work). The cache excludes command overlays,
+invalidates on geometry/encoder/filter/colour changes, and falls back to
+complete conversion when dense damage or storage limits apply. Because
+comparison uses the actual newest composed image, it does not assume
+CEF's most recent dirty rectangle includes intermediate coalesced paints.
+Reports include sampled/reused cell and verification counts.
+Performance improvements must be measured; this does not avoid full
+source copying or popup composition.
+
 ### Differential output (opt-in)
 
 `--emitter differential` emits changed terminal-cell runs using cursor/SGR/glyph

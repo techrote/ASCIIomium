@@ -5,6 +5,7 @@
 #include <bit>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <vector>
@@ -337,6 +338,18 @@ TerminalCell FitSpatial(const std::array<Rgb8, 8>& samples, unsigned n,
   return {EncodeSpatialGlyph(best, mode), qfg, qbg};
 }
 
+TerminalCell SpatialCell(ImageView source, const asciiomium::geometry::RectD& content,
+                         int col, int content_row, int subrows,
+                         GlyphMode mode, const RenderConfig& config,
+                         const ColorQuantizer& quantizer) {
+  std::array<Rgb8, 8> samples{};
+  for (int y = 0; y < subrows; ++y)
+    for (int x = 0; x < 2; ++x)
+      samples[static_cast<unsigned>(2 * y + x)] = Sample(
+          source, content, col * 2 + x, content_row * subrows + y, config);
+  return FitSpatial(samples, static_cast<unsigned>(2 * subrows), mode, quantizer);
+}
+
 }  // namespace
 
 std::string_view GlyphModeName(GlyphMode mode) noexcept {
@@ -403,19 +416,135 @@ TerminalFrame RenderGlyphs(
         cells.push_back({U' ', blank, blank});
         continue;
       }
-      std::array<Rgb8, 8> samples{};
-      for (int y = 0; y < subrows; ++y) {
-        for (int x = 0; x < 2; ++x) {
-          samples[static_cast<unsigned>(2 * y + x)] = Sample(
-              source, content, col * 2 + x,
-              (row - transform.reserved_rows()) * subrows + y, config);
-        }
-      }
-      cells.push_back(FitSpatial(samples, static_cast<unsigned>(2 * subrows),
-                                 mode, quantizer));
+      cells.push_back(SpatialCell(source, content, col,
+          row - transform.reserved_rows(), subrows, mode, config, quantizer));
     }
   }
   return TerminalFrame(target.columns, target.rows, std::move(cells));
+}
+
+void IncrementalGlyphRenderer::Reset() noexcept {
+  transform_.reset();
+  // Release rather than retain arbitrarily large old geometry after fallback.
+  std::vector<std::uint8_t>().swap(previous_source_);
+  previous_frame_ = TerminalFrame{};
+  stats_ = {};
+}
+
+TerminalFrame IncrementalGlyphRenderer::Render(
+    ImageView source, const asciiomium::geometry::ViewportTransform& transform,
+    GlyphMode mode, const RenderConfig& config) {
+  if (!source.valid() || source.width != transform.browser_width() ||
+      source.height != transform.browser_height())
+    throw std::invalid_argument("source does not match authoritative viewport");
+  if (mode != GlyphMode::HalfBlock && mode != GlyphMode::Quadrant && mode != GlyphMode::Braille)
+    throw std::invalid_argument("invalid glyph mode");
+
+  const int cols = transform.terminal_columns(), rows = transform.terminal_rows();
+  const auto count = static_cast<std::size_t>(cols) * rows;
+  const auto row_bytes = static_cast<std::size_t>(source.width) * 4u;
+  const auto bytes = row_bytes * source.height;
+  // Only the immutable, built-in quantisers have a stable mode identity.
+  const auto* builtin = dynamic_cast<const ModeQuantizer*>(config.quantizer);
+  const ColorMode colors = builtin ? builtin->mode() : ColorMode::TrueColor;
+  if ((config.quantizer && !builtin) || bytes > kMaxSourceBytes ||
+      count > kMaxCachedCells) {
+    Reset();
+    auto frame = RenderGlyphs(source, transform, mode, config);
+    stats_.full_render = true;
+    stats_.sampled_cells = frame.size();
+    return frame;
+  }
+
+  const bool compatible = transform_ && *transform_ == transform &&
+      format_ == source.format && mode_ == mode && colors_ == colors &&
+      filter_ == config.filter && background_ == config.alpha_background &&
+      previous_source_.size() == bytes && previous_frame_.size() == count;
+  IncrementalRenderStats next{};
+  std::vector<std::uint8_t> dirty;
+  if (compatible) {
+    dirty.resize(count);
+    constexpr int tile = 32;
+    const auto& rect = transform.content_terminal_rect();
+    // Conservative projection in terminal coordinates. Expand by one cell
+    // on each side to cover sample support and floating-point boundaries.
+    for (int y = 0; y < source.height; y += tile) {
+      const int y1 = std::min(y + tile, source.height);
+      for (int x = 0; x < source.width; x += tile) {
+        const int x1 = std::min(x + tile, source.width);
+        ++next.inspected_tiles;
+        bool changed = false;
+        const auto offset = static_cast<std::size_t>(x) * 4u;
+        const auto length = static_cast<std::size_t>(x1 - x) * 4u;
+        for (int sy = y; sy < y1; ++sy) {
+          if (std::memcmp(source.data + static_cast<std::size_t>(sy) * source.stride_bytes + offset,
+                          previous_source_.data() + static_cast<std::size_t>(sy) * row_bytes + offset,
+                          length) != 0) { changed = true; break; }
+        }
+        if (!changed) continue;
+        ++next.changed_tiles;
+        const int x0 = std::clamp(static_cast<int>(std::floor(rect.x + rect.width * x / source.width)) - 1, 0, cols);
+        const int x2 = std::clamp(static_cast<int>(std::ceil(rect.x + rect.width * x1 / source.width)) + 1, 0, cols);
+        const int y0 = std::clamp(static_cast<int>(std::floor(rect.y + rect.height * y / source.height)) - 1, transform.reserved_rows(), rows);
+        const int y2 = std::clamp(static_cast<int>(std::ceil(rect.y + rect.height * y1 / source.height)) + 1, transform.reserved_rows(), rows);
+        for (int r = y0; r < y2; ++r)
+          std::fill(dirty.begin() + static_cast<std::size_t>(r) * cols + x0,
+                    dirty.begin() + static_cast<std::size_t>(r) * cols + x2, std::uint8_t{1});
+      }
+    }
+    next.sampled_cells = static_cast<std::uint64_t>(std::count(dirty.begin(), dirty.end(), std::uint8_t{1}));
+  }
+
+  TerminalFrame frame;
+  if (!compatible || next.sampled_cells * 4u >= count * 3u) {
+    frame = RenderGlyphs(source, transform, mode, config);
+    next.full_render = true;
+    next.sampled_cells = count;
+  } else {
+    auto cells = previous_frame_.cells();
+    static const ModeQuantizer truecolor(ColorMode::TrueColor);
+    const ColorQuantizer& quantizer = config.quantizer ? *config.quantizer : truecolor;
+    const int subrows = mode == GlyphMode::Braille ? 4 : 2;
+    const auto& old = transform.content_sample_rect();
+    const double ys = subrows / 2.0;
+    const asciiomium::geometry::RectD spatial{old.x * 2, old.y * ys, old.width * 2, old.height * ys};
+    for (int r = transform.reserved_rows(); r < rows; ++r) {
+      for (int col = 0; col < cols; ++col) {
+        const auto i = static_cast<std::size_t>(r) * cols + col;
+        if (!dirty[i]) continue;
+        const int cr = r - transform.reserved_rows();
+        if (mode == GlyphMode::HalfBlock) {
+          // Identical sampling/quantisation/order to the untouched reference.
+          const auto upper = quantizer.Quantize(Sample(source, old, col, cr * 2, config));
+          const auto lower = quantizer.Quantize(Sample(source, old, col, cr * 2 + 1, config));
+          cells[i] = {kUpperHalfBlock, upper, lower};
+        } else {
+          cells[i] = SpatialCell(source, spatial, col, cr, subrows, mode, config, quantizer);
+        }
+      }
+    }
+    frame = TerminalFrame(cols, rows, std::move(cells));
+    next.reused_cells = count - next.sampled_cells;
+  }
+
+  // A cache publication must not leave compatible metadata attached to stale
+  // source/frame state if an allocation fails. Prepare both owning copies first.
+  auto committed_frame = frame;
+  // Reuse allocation after a stable geometry; resize may throw before any
+  // source bytes are modified. The following row copies cannot throw.
+  previous_source_.resize(bytes);
+  for (int y = 0; y < source.height; ++y)
+    std::memcpy(previous_source_.data() + static_cast<std::size_t>(y) * row_bytes,
+                source.data + static_cast<std::size_t>(y) * source.stride_bytes, row_bytes);
+  previous_frame_ = std::move(committed_frame);
+  transform_ = transform;
+  format_ = source.format;
+  mode_ = mode;
+  colors_ = colors;
+  filter_ = config.filter;
+  background_ = config.alpha_background;
+  stats_ = next;
+  return frame;
 }
 
 }  // namespace asciiomium::render

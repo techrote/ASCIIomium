@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <string_view>
 
 #include "geometry/viewport_transform.h"
@@ -54,6 +55,40 @@ enum class GlyphMode { HalfBlock, Quadrant, Braille };
 [[nodiscard]] TerminalFrame RenderGlyphs(
     ImageView source, const asciiomium::geometry::ViewportTransform& transform,
     GlyphMode mode, const RenderConfig& config = {});
+
+// Detached, opt-in exact source-difference renderer. Compare the *composited*
+// source snapshot with the last rendered snapshot, not the most recent CEF
+// dirty rectangle list: intermediate paints can be coalesced. Cache the pure
+// renderer output only, never a terminal overlay or presumed console state.
+struct IncrementalRenderStats {
+  std::uint64_t sampled_cells = 0;
+  std::uint64_t reused_cells = 0;
+  std::uint64_t inspected_tiles = 0;
+  std::uint64_t changed_tiles = 0;
+  bool full_render = false;
+};
+
+class IncrementalGlyphRenderer {
+ public:
+  static constexpr std::size_t kMaxSourceBytes = 32u * 1024u * 1024u;
+  static constexpr std::size_t kMaxCachedCells = 250'000;
+  [[nodiscard]] TerminalFrame Render(
+      ImageView source, const asciiomium::geometry::ViewportTransform& transform,
+      GlyphMode mode, const RenderConfig& config = {});
+  [[nodiscard]] const IncrementalRenderStats& stats() const noexcept { return stats_; }
+  void Reset() noexcept;
+
+ private:
+  std::vector<std::uint8_t> previous_source_;
+  TerminalFrame previous_frame_;
+  std::optional<asciiomium::geometry::ViewportTransform> transform_;
+  PixelFormat format_ = PixelFormat::RGBA8;
+  GlyphMode mode_ = GlyphMode::HalfBlock;
+  ColorMode colors_ = ColorMode::TrueColor;
+  SamplingFilter filter_ = SamplingFilter::BoxAverage;
+  Rgb8 background_{};
+  IncrementalRenderStats stats_{};
+};
 
 // Convenience/reference path used by offline tools and older tests. Geometry is
 // still computed by the shared ViewportTransform implementation.

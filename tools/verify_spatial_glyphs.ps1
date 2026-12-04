@@ -22,6 +22,7 @@ $cases = @(
 )
 $encoders = @{ halfblock='halfblock-u2580'; quadrant='quadrant-2x2'; braille='braille-2x4' }
 $results = [System.Collections.Generic.List[object]]::new()
+$incrementalResults = [System.Collections.Generic.List[object]]::new()
 $summaryPath = Join-Path $output 'summary.json'
 # Write an incomplete checkpoint before the first run and after each success.
 # A failed run retains previous observations, native logs and any partial files.
@@ -38,6 +39,7 @@ function Write-Summary([string]$status, [string]$failure = '') {
     observation_scope = 'Separate real CEF headless runs; full and differential byte comparisons are paired within each run, not across glyph modes. Caps are requested caps, not displayed FPS.'
     svg_scope = 'Ideal binary mask coverage; not measured font coverage or physical terminal capture.'
     cases = $results.ToArray()
+    incremental_cases = $incrementalResults.ToArray()
   } | ConvertTo-Json -Depth 16 | Set-Content -Encoding utf8 $summaryPath
 }
 Write-Summary 'incomplete'
@@ -117,6 +119,20 @@ try {
     if (-not ($results | Where-Object { $_.glyph -eq $mode -and $_.final_nonbaseline_glyph_count -gt 0 })) {
       throw "No nonbaseline glyph observed across corpus: $mode"
     }
+  }
+  # Same-frame exact oracle for the incremental path. Separate timing samples
+  # include verification overhead and are not a production throughput claim.
+  foreach ($mode in @('halfblock','quadrant','braille')) {
+    $report = Join-Path $output "incremental-$mode.json"
+    $log = Join-Path $output "incremental-$mode.log"
+    & $exe --private --fixture motion-scroll --glyph $mode --verify-incremental --width 640 --height 360 --columns 160 --rows 50 --fps 30 --cef-fps 60 --emitter differential --benchmark 5s --no-terminal --quiet --report $report > $log 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "Incremental reference check failed: $mode" }
+    $r = Get-Content -Raw $report | ConvertFrom-Json
+    $n = $r.telemetry.output.rendered_frames
+    if (-not $r.runtime.closed_cleanly -or -not $r.browser.profile_cleanup -or $n -lt 2 -or $r.telemetry.identity.source_revision -ne $revision -or $r.telemetry.identity.source_tree -ne $tree -or $r.telemetry.identity.source_dirty) { throw "Incremental CEF identity/lifecycle failed: $mode" }
+    if (-not $r.renderer.incremental -or -not $r.renderer.incremental_verify -or $r.renderer.incremental_verified_frames -ne $n -or ($r.renderer.incremental_sampled_cells + $r.renderer.incremental_reused_cells) -ne ($n * 160 * 50)) { throw "Incremental accounting failed: $mode" }
+    $incrementalResults.Add([ordered]@{ glyph=$mode; frames=$n; renderer=$r.renderer; report_sha256=(Get-FileHash -Algorithm SHA256 $report).Hash.ToLowerInvariant() })
+    Write-Summary 'incomplete'
   }
   & $exe --glyph invalid --no-terminal --benchmark 3s > (Join-Path $output 'invalid-glyph.log') 2>&1
   if ($LASTEXITCODE -ne 2) { throw 'Invalid glyph CLI option was accepted' }

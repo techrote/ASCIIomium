@@ -73,6 +73,8 @@ struct Options {
   int max_frames = 0;
   bool differential_output = false;
   bool compare_emitter = false;
+  bool incremental_render = false;
+  bool verify_incremental = false;
   int full_repaint_ms = 0;
   double cell_aspect = 0.5;
   asciiomium::geometry::FitMode fit_mode =
@@ -128,6 +130,12 @@ struct LiveEvidence {
   int terminal_columns = 0;
   int terminal_rows = 0;
   std::uint64_t popup_composited_frames = 0;
+  std::uint64_t incremental_sampled_cells = 0;
+  std::uint64_t incremental_reused_cells = 0;
+  std::uint64_t incremental_full_frames = 0;
+  std::uint64_t incremental_verified_frames = 0;
+  std::uint64_t incremental_inspected_tiles = 0;
+  std::uint64_t incremental_changed_tiles = 0;
   std::uint64_t loop_iterations = 0;
   std::uint64_t idle_iterations = 0;
   std::uint64_t input_decoded_events = 0;
@@ -251,6 +259,8 @@ void PrintUsage() {
       << "  --cef-fps N             CEF windowless frame-rate cap, 1..60 (default 60)\n"
       << "  --colors MODE           true|16|256|512|1024 (default 1024)\n"
       << "  --glyph MODE            halfblock|quadrant|braille (default halfblock)\n"
+      << "  --incremental           reuse unchanged composited-source cells (opt-in)\n"
+      << "  --verify-incremental    compare each incremental frame to full reference (adds work)\n"
       << "  --filter MODE           box|nearest (default box)\n"
       << "  --fit MODE              contain|stretch (default contain)\n"
       << "  --cell-aspect RATIO     cell width/height, 0.05..4 (default 0.5)\n"
@@ -364,6 +374,11 @@ bool ParseArgs(int argc, char** argv, Options* options) {
     } else if (arg == "--glyph") {
       if (i + 1 >= argc || !asciiomium::render::TryParseGlyphMode(argv[i + 1], &options->glyph_mode)) return false;
       ++i;
+    } else if (arg == "--incremental") {
+      options->incremental_render = true;
+    } else if (arg == "--verify-incremental") {
+      options->incremental_render = true;
+      options->verify_incremental = true;
     } else if (arg == "--filter") {
       if (i + 1 >= argc || !ParseFilter(argv[i + 1], &options->filter)) {
         return false;
@@ -790,7 +805,15 @@ void WriteReport(const std::filesystem::path& path,
       << ",\"terminal_rows\":" << evidence.terminal_rows
       << ",\"fit_mode\":\""
       << asciiomium::geometry::FitModeName(options.fit_mode)
-      << "\",\"cell_aspect\":" << options.cell_aspect << "},\n"
+      << "\",\"cell_aspect\":" << options.cell_aspect
+      << ",\"incremental\":" << (options.incremental_render ? "true" : "false")
+      << ",\"incremental_verify\":" << (options.verify_incremental ? "true" : "false")
+      << ",\"incremental_sampled_cells\":" << evidence.incremental_sampled_cells
+      << ",\"incremental_reused_cells\":" << evidence.incremental_reused_cells
+      << ",\"incremental_full_frames\":" << evidence.incremental_full_frames
+      << ",\"incremental_verified_frames\":" << evidence.incremental_verified_frames
+      << ",\"incremental_inspected_tiles\":" << evidence.incremental_inspected_tiles
+      << ",\"incremental_changed_tiles\":" << evidence.incremental_changed_tiles << "},\n"
       << "  \"geometry\":{\"generation\":" << evidence.geometry_generation
       << ",\"sample_columns\":" << evidence.sample_columns
       << ",\"sample_rows\":" << evidence.sample_rows
@@ -1166,6 +1189,7 @@ int BrowserProcessMain(const Options& options, const CefMainArgs& main_args,
   asciiomium::runtime::FrameScheduler scheduler(options.fps);
   asciiomium::render::ModeQuantizer quantizer(options.color_mode);
   asciiomium::render::RenderConfig render_config;
+  asciiomium::render::IncrementalGlyphRenderer incremental;
   render_config.filter = options.filter;
   render_config.fit_mode = options.fit_mode;
   render_config.cell_aspect = options.cell_aspect;
@@ -1514,8 +1538,24 @@ int BrowserProcessMain(const Options& options, const CefMainArgs& main_args,
           composed.bgra.data(), composed.width, composed.height,
           static_cast<std::size_t>(composed.width) * 4u,
           asciiomium::render::PixelFormat::BGRA8};
-      auto terminal_frame = asciiomium::render::RenderGlyphs(
-          source_view, *viewport_snapshot.transform, options.glyph_mode, render_config);
+      auto terminal_frame = options.incremental_render
+          ? incremental.Render(source_view, *viewport_snapshot.transform, options.glyph_mode, render_config)
+          : asciiomium::render::RenderGlyphs(source_view, *viewport_snapshot.transform, options.glyph_mode, render_config);
+      if (options.incremental_render) {
+        const auto stats = incremental.stats();
+        if (options.verify_incremental) {
+          const auto reference = asciiomium::render::RenderGlyphs(
+              source_view, *viewport_snapshot.transform, options.glyph_mode, render_config);
+          if (terminal_frame != reference)
+            throw std::runtime_error("incremental renderer differs from full reference");
+          ++evidence.incremental_verified_frames;
+        }
+        evidence.incremental_sampled_cells += stats.sampled_cells;
+        evidence.incremental_reused_cells += stats.reused_cells;
+        evidence.incremental_full_frames += stats.full_render ? 1 : 0;
+        evidence.incremental_inspected_tiles += stats.inspected_tiles;
+        evidence.incremental_changed_tiles += stats.changed_tiles;
+      }
       if (options.terminal_output && (show_status || commands.active())) {
         // Transient, one-row overlay: no viewport reservation or altered mouse
         // coordinate transform. Pointer events are consumed during command entry.

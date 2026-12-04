@@ -340,6 +340,67 @@ void TestSpatialGlyphModes() {
   Expect(threw, "mismatched geometry rejected");
 }
 
+void TestIncrementalGlyphs() {
+  using namespace asciiomium::render;
+  using asciiomium::geometry::ViewportTransform;
+  constexpr int w = 131, h = 73;
+  constexpr std::size_t stride = w * 4u + 13u;
+  std::vector<std::uint8_t> pixels(stride * h);
+  std::uint32_t rng = 0x12345678u;
+  auto random = [&] { rng = rng * 1664525u + 1013904223u; return rng >> 24; };
+  for (auto& p : pixels) p = static_cast<std::uint8_t>(random());
+  const ImageView image{pixels.data(), w, h, stride, PixelFormat::BGRA8};
+  const auto contain = ViewportTransform::Create({39, 19, 1, w, h, 0.63, FitMode::Contain});
+  const auto stretch = ViewportTransform::Create({33, 21, 0, w, h, 0.5, FitMode::Stretch});
+  ModeQuantizer color(ColorMode::Rgb1024), indexed(ColorMode::Indexed256);
+  for (const auto mode : {GlyphMode::HalfBlock, GlyphMode::Quadrant, GlyphMode::Braille}) {
+    for (const auto filter : {SamplingFilter::Nearest, SamplingFilter::BoxAverage}) {
+      IncrementalGlyphRenderer cache;
+      RenderConfig config;
+      config.filter = filter;
+      config.quantizer = &color;
+      const auto compare = [&](const ViewportTransform& transform, GlyphMode glyph) {
+        auto out = cache.Render(image, transform, glyph, config);
+        Expect(out == RenderGlyphs(image, transform, glyph, config), "incremental exact reference");
+        Expect(cache.stats().sampled_cells + cache.stats().reused_cells == out.size(),
+               "incremental cell accounting");
+      };
+      compare(contain, mode);
+      Expect(cache.stats().full_render, "initial full render");
+      compare(contain, mode);
+      Expect(cache.stats().sampled_cells == 0 && cache.stats().reused_cells == 39u * 19u,
+             "identical source reuse");
+      for (int step = 0; step < 24; ++step) {
+        const int x = (step * 31 + 31) % w, y = (step * 17 + 31) % h;
+        pixels[static_cast<std::size_t>(y) * stride + static_cast<std::size_t>(x) * 4u + step % 4] ^= 255;
+        // Change a distant pixel before the next render (coalesced source updates).
+        if (step % 3 == 0) pixels[static_cast<std::size_t>(h-1-y) * stride + (w-1-x)*4u] ^= 127;
+        compare(contain, mode);
+      }
+      compare(stretch, mode);
+      Expect(cache.stats().full_render, "geometry invalidates cache");
+      config.quantizer = &indexed;
+      compare(stretch, mode);
+      Expect(cache.stats().full_render, "colour mode invalidates cache");
+      config.alpha_background = {1, 2, 3};
+      compare(stretch, mode);
+      Expect(cache.stats().full_render, "background invalidates cache");
+      compare(stretch, GlyphMode::HalfBlock);
+      cache.Reset();
+      compare(stretch, mode);
+      Expect(cache.stats().full_render, "reset invalidates cache");
+      // A dense change must use the full reference fallback.
+      for (auto& p : pixels) p ^= 255;
+      compare(stretch, mode);
+      Expect(cache.stats().full_render, "dense source fallback");
+      FixedQuantizer custom;
+      config.quantizer = &custom;
+      compare(stretch, mode);
+      compare(stretch, mode);
+      Expect(cache.stats().full_render, "unknown quantiser cannot reuse stale cells");
+    }
+  }
+}
 }  // namespace
 
 int main() {
@@ -355,6 +416,7 @@ int main() {
     TestIndexedModeDoesNotChangeGlyphGeometry();
     TestHardBoundsAndDeterminism();
     TestSpatialGlyphModes();
+    TestIncrementalGlyphs();
   } catch (const std::exception& error) {
     std::cerr << "render golden test failed: " << error.what() << '\n';
     return 1;

@@ -46,8 +46,22 @@ Headless bytes are serialized bytes, not console write throughput or display FPS
 Existing Windows workflow must pass the native golden tests, CEF lifecycle,
 and clean extraction at exact new source before an owner candidate is admitted.
 
+Increment 2 introduces opt-in exact source-difference reuse. A 32x32 tile
+comparison of successive composited BGRA snapshots conservatively projects
+changed tiles into terminal cells; neither hashes nor a latest-paint-only
+dirty rectangle can create false cache hits. The cache is invalidated by
+geometry, glyph, filter, colour mode, background or pixel format changes;
+custom quantisers and oversized caches fall back to the complete renderer.
+Limits: 32 MiB source copy and 250,000 cached cells; dense damage triggers
+full conversion. Command overlays stay outside the cache.
+--verify-incremental compares every resulting logical frame against the
+full reference before serialization. CI includes three real CEF checks and
+randomized padded-stride, coalesced-update and geometry/colour regressions.
+This path still snapshots and composites the entire source; it is not
+complete upstream dirty-region propagation or a proven speedup.
+
 Open work: font atlas and perceptual colour/contrast modelling, temporal
-coherence, incremental sampling/damage propagation, browsing controls,
+coherence, upstream damage propagation, browsing controls,
 multimedia fixtures and a detached integration interface. Actual terminal
 captures, physical startup/restoration, repeated lifecycle, and owner soak
 are not established by this source change. Existing CEF sandbox-disabled
