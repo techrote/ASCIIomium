@@ -5,6 +5,7 @@
 #include "browser/bounded_text.h"
 
 #include <algorithm>
+#include <cmath>
 #include <utility>
 
 #include "browser/fixture_observation.h"
@@ -116,8 +117,12 @@ void OsrClient::ResetMainNavigationState() {
     load_error_text_.clear();
     failed_url_.clear();
   }
+  find_query_.clear();
   std::lock_guard lock(display_mutex_);
   status_.notice.clear();
+  status_.find_active = false;
+  status_.find_final = false;
+  status_.find_identifier = status_.find_count = status_.find_ordinal = -1;
   ++status_.revision;
 }
 
@@ -350,9 +355,129 @@ bool OsrClient::Navigate(const BrowserCommand& command) {
     case BrowserAction::Reload: browser_->Reload(); break;
     case BrowserAction::HardReload: browser_->ReloadIgnoreCache(); break;
     case BrowserAction::Stop: browser_->StopLoad(); break;
+    case BrowserAction::Help:
+      Notice("open/back/forward/reload | find/next/prev/clear | zoom-in/out/reset | copy/cut/paste/select-all | --help");
+      break;
+    case BrowserAction::Find:
+    case BrowserAction::FindNext:
+    case BrowserAction::FindPrevious: {
+      auto host = browser_->GetHost();
+      if (!host) return false;
+      const bool initial = command.action == BrowserAction::Find;
+      if (initial) {
+        // Validate direct callers as well as the command row. Stop any earlier
+        // search before beginning this one; never log the query.
+        if (command.argument.empty() ||
+            command.argument.size() > BrowserCommands::kMaximumFindBytes ||
+            std::any_of(command.argument.begin(), command.argument.end(),
+                        [](unsigned char ch) { return ch < 0x20 || ch == 0x7f; }))
+          return false;
+        {
+          std::lock_guard lock(display_mutex_);
+          status_.find_active = false;
+        }
+        host->StopFinding(true);
+        find_query_ = command.argument;
+      }
+      if (find_query_.empty()) { Notice("Use find TEXT first."); break; }
+      {
+        std::lock_guard lock(display_mutex_);
+        status_.find_active = true;
+        status_.find_final = false;
+        if (initial) status_.find_count = status_.find_ordinal = -1;
+        ++status_.find_requests;
+        ++status_.revision;
+      }
+      Notice("Finding...");
+      host->Find(find_query_, command.action != BrowserAction::FindPrevious,
+                 false, !initial);
+      break;
+    }
+    case BrowserAction::FindClear: {
+      auto host = browser_->GetHost();
+      if (!host) return false;
+      find_query_.clear();
+      {
+        std::lock_guard lock(display_mutex_);
+        status_.find_active = false;
+        status_.find_final = false;
+        status_.find_count = status_.find_ordinal = -1;
+        ++status_.revision;
+      }
+      host->StopFinding(true);
+      Notice("Find cleared.");
+      break;
+    }
+    case BrowserAction::ZoomIn:
+    case BrowserAction::ZoomOut:
+    case BrowserAction::ZoomReset: {
+      auto host = browser_->GetHost();
+      if (!host) return false;
+      const auto action = command.action == BrowserAction::ZoomIn
+          ? CEF_ZOOM_COMMAND_IN : (command.action == BrowserAction::ZoomOut
+          ? CEF_ZOOM_COMMAND_OUT : CEF_ZOOM_COMMAND_RESET);
+      const bool allowed = host->CanZoom(action);
+      if (allowed) host->Zoom(action);
+      const double level = host->GetZoomLevel();
+      {
+        std::lock_guard lock(display_mutex_);
+        if (allowed) ++status_.zoom_requests;
+        status_.zoom_observed = std::isfinite(level);
+        status_.zoom_level = status_.zoom_observed ? level : 0.0;
+        ++status_.revision;
+      }
+      Notice(allowed ? "Browser zoom changed." : "Browser zoom limit/default.");
+      break;
+    }
+    case BrowserAction::Copy:
+    case BrowserAction::Cut:
+    case BrowserAction::Paste:
+    case BrowserAction::SelectAll: {
+      // Explicit user command only. Let CEF perform normal focused-frame
+      // editing operations; do not read the clipboard or change permissions.
+      const auto frame = browser_->GetFocusedFrame();
+      if (!frame) return false;
+      switch (command.action) {
+        case BrowserAction::Copy: frame->Copy(); break;
+        case BrowserAction::Cut: frame->Cut(); break;
+        case BrowserAction::Paste: frame->Paste(); break;
+        case BrowserAction::SelectAll: frame->SelectAll(); break;
+        default: break;
+      }
+      {
+        std::lock_guard lock(display_mutex_);
+        ++status_.editing_requests;
+        ++status_.revision;
+      }
+      Notice("Editing command sent to Chromium.");
+      break;
+    }
     default: return false;
   }
   return true;
+}
+
+void OsrClient::OnFindResult(CefRefPtr<CefBrowser> browser, int identifier,
+                             int count, const CefRect&, int ordinal, bool final) {
+  callback_state_->Diagnostic([&] {
+    if (!browser_ || !browser || !browser_->IsSame(browser) || closing_) return;
+    int matches = -1, active = -1;
+    {
+      std::lock_guard lock(display_mutex_);
+      if (!status_.find_active || identifier < status_.find_identifier) return;
+      status_.find_identifier = identifier;
+      if (count >= 0) status_.find_count = count;
+      if (ordinal >= 0) status_.find_ordinal = ordinal;
+      status_.find_final = final;
+      ++status_.find_notifications;
+      ++status_.revision;
+      matches = status_.find_count;
+      active = status_.find_ordinal;
+    }
+    if (matches >= 0)
+      Notice("Find " + std::to_string(std::max(active, 0)) + "/" +
+             std::to_string(matches) + (final ? "" : " (searching)"));
+  });
 }
 
 void OsrClient::OnLoadingStateChange(CefRefPtr<CefBrowser>, bool loading,

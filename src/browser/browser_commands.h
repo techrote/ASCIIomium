@@ -10,6 +10,8 @@ namespace asciiomium::browser {
 
 enum class BrowserAction {
   None, Open, Back, Forward, Reload, HardReload, Stop, Status, Repaint, Quit,
+  Help, Find, FindNext, FindPrevious, FindClear, ZoomIn, ZoomOut, ZoomReset,
+  Copy, Cut, Paste, SelectAll,
 };
 
 struct BrowserCommand {
@@ -23,6 +25,7 @@ struct BrowserCommand {
 class BrowserCommands {
  public:
   static constexpr std::size_t kMaximumBytes = 2048;
+  static constexpr std::size_t kMaximumFindBytes = 512;
   bool Handle(const input::KeyboardEvent& event, BrowserCommand* command);
   [[nodiscard]] bool active() const noexcept { return active_; }
   [[nodiscard]] const std::string& text() const noexcept { return text_; }

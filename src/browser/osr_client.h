@@ -16,6 +16,7 @@
 #include "include/cef_client.h"
 #include "include/cef_dialog_handler.h"
 #include "include/cef_display_handler.h"
+#include "include/cef_find_handler.h"
 #include "include/cef_download_handler.h"
 #include "include/cef_jsdialog_handler.h"
 #include "include/cef_permission_handler.h"
@@ -51,6 +52,18 @@ struct BrowserStatus {
   std::uint64_t denied_protocols = 0;
   std::uint64_t denied_certificates = 0;
   std::uint64_t denied_dialogs = 0;
+  // Counts only; no search text, selected text or clipboard contents retained in reports.
+  bool find_active = false;
+  bool find_final = false;
+  int find_identifier = -1;
+  int find_count = -1;
+  int find_ordinal = -1;
+  std::uint64_t find_requests = 0;
+  std::uint64_t find_notifications = 0;
+  std::uint64_t zoom_requests = 0;
+  std::uint64_t editing_requests = 0;
+  bool zoom_observed = false;
+  double zoom_level = 0.0;
 };
 
 // Minimal single-browser CEF client used by the CPU OSR correctness path.
@@ -64,6 +77,7 @@ class OsrClient final : public CefClient,
                         public CefLifeSpanHandler,
                         public CefLoadHandler,
                         public CefDisplayHandler,
+                        public CefFindHandler,
                         public CefRequestHandler,
                         public CefResourceRequestHandler,
                         public CefPermissionHandler,
@@ -80,6 +94,7 @@ class OsrClient final : public CefClient,
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
   CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
   CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
+  CefRefPtr<CefFindHandler> GetFindHandler() override { return this; }
   CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
   CefRefPtr<CefPermissionHandler> GetPermissionHandler() override { return this; }
   CefRefPtr<CefDownloadHandler> GetDownloadHandler() override { return this; }
@@ -87,6 +102,7 @@ class OsrClient final : public CefClient,
   CefRefPtr<CefDialogHandler> GetDialogHandler() override { return this; }
 
   void OnLoadingStateChange(CefRefPtr<CefBrowser>, bool, bool, bool) override;
+  void OnFindResult(CefRefPtr<CefBrowser>, int, int, const CefRect&, int, bool) override;
   void OnAddressChange(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
                        const CefString&) override;
   bool OnBeforeBrowse(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
@@ -243,6 +259,7 @@ class OsrClient final : public CefClient,
   std::string latest_fixture_observation_;
   BrowserRuntimeOptions runtime_;
   BrowserStatus status_;
+  std::string find_query_;  // UI thread only; never serialized or logged.
   std::shared_ptr<CallbackState> callback_state_;
   bool closing_ = false;
   struct Download {

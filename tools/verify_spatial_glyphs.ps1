@@ -23,6 +23,7 @@ $cases = @(
 $encoders = @{ halfblock='halfblock-u2580'; quadrant='quadrant-2x2'; braille='braille-2x4' }
 $results = [System.Collections.Generic.List[object]]::new()
 $incrementalResults = [System.Collections.Generic.List[object]]::new()
+$controlResults = [System.Collections.Generic.List[object]]::new()
 $summaryPath = Join-Path $output 'summary.json'
 # Write an incomplete checkpoint before the first run and after each success.
 # A failed run retains previous observations, native logs and any partial files.
@@ -40,6 +41,7 @@ function Write-Summary([string]$status, [string]$failure = '') {
     svg_scope = 'Ideal binary mask coverage; not measured font coverage or physical terminal capture.'
     cases = $results.ToArray()
     incremental_cases = $incrementalResults.ToArray()
+    browser_control_cases = $controlResults.ToArray()
   } | ConvertTo-Json -Depth 16 | Set-Content -Encoding utf8 $summaryPath
 }
 Write-Summary 'incomplete'
@@ -132,6 +134,34 @@ try {
     if (-not $r.runtime.closed_cleanly -or -not $r.browser.profile_cleanup -or $n -lt 2 -or $r.telemetry.identity.source_revision -ne $revision -or $r.telemetry.identity.source_tree -ne $tree -or $r.telemetry.identity.source_dirty) { throw "Incremental CEF identity/lifecycle failed: $mode" }
     if (-not $r.renderer.incremental -or -not $r.renderer.incremental_verify -or $r.renderer.incremental_verified_frames -ne $n -or ($r.renderer.incremental_sampled_cells + $r.renderer.incremental_reused_cells) -ne ($n * 160 * 50)) { throw "Incremental accounting failed: $mode" }
     $incrementalResults.Add([ordered]@{ glyph=$mode; frames=$n; renderer=$r.renderer; report_sha256=(Get-FileHash -Algorithm SHA256 $report).Hash.ToLowerInvariant() })
+    Write-Summary 'incomplete'
+  }
+  # Explicit commands on a bundled local fixture, through the actual VT parser
+  # and Chromium APIs. No clipboard inspection or external navigation.
+  $commandCases = @(
+    @{ Name='find'; Commands=@('find Solid surfaces'); Profile='text'; Encoder='quadrant-2x2' },
+    @{ Name='find-clear'; Commands=@('find Solid surfaces','find-clear'); Profile='photo'; Encoder='halfblock-u2580' },
+    @{ Name='zoom-in'; Commands=@('zoom-in'); Profile='motion'; Encoder='halfblock-u2580' },
+    @{ Name='zoom-reset'; Commands=@('zoom-in','zoom-reset'); Profile='art'; Encoder='braille-2x4' }
+  )
+  foreach ($case in $commandCases) {
+    $report = Join-Path $output "browser-$($case.Name).json"
+    $log = Join-Path $output "browser-$($case.Name).log"
+    $bytes = ''
+    foreach ($command in $case.Commands) { $bytes += [char]27 + [string][char]15 + $command + [char]13 }
+    $hex = [Convert]::ToHexString([System.Text.Encoding]::UTF8.GetBytes($bytes))
+    & $exe --private --fixture flat-ui --freeze --render-profile $case.Profile --fps 20 --width 640 --height 360 --columns 120 --rows 40 --benchmark 10s --no-terminal --quiet --input-hex $hex --report $report > $log 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "Browser command case failed: $($case.Name)" }
+    $raw = Get-Content -Raw $report
+    $r = $raw | ConvertFrom-Json
+    if (-not $r.runtime.closed_cleanly -or -not $r.browser.profile_cleanup -or -not $r.load.complete -or $r.telemetry.identity.source_revision -ne $revision -or $r.telemetry.identity.source_tree -ne $tree -or $r.telemetry.identity.source_dirty) { throw "Browser command identity/lifecycle: $($case.Name)" }
+    if ($r.renderer.render_profile -ne $case.Profile -or $r.renderer.glyph_encoder -ne $case.Encoder -or $r.renderer.max_fps -ne 20) { throw "Render profile or explicit override not applied: $($case.Name)" }
+    if ($case.Name -eq 'find' -and (-not $r.browser.find_active -or -not $r.browser.find_final -or $r.browser.find_count -lt 1 -or $r.browser.find_ordinal -lt 1 -or $r.browser.find_requests -ne 1)) { throw 'Native Chromium find result not established' }
+    if ($case.Name -eq 'find-clear' -and ($r.browser.find_active -or $null -ne $r.browser.find_count -or $r.browser.find_requests -ne 1)) { throw 'Find clear not established' }
+    if ($case.Name -eq 'zoom-in' -and ($r.browser.zoom_requests -ne 1 -or $r.browser.zoom_level -le 0)) { throw 'CEF zoom-in not established' }
+    if ($case.Name -eq 'zoom-reset' -and ($r.browser.zoom_requests -ne 2 -or $null -eq $r.browser.zoom_level -or [Math]::Abs($r.browser.zoom_level) -gt 0.00001)) { throw 'CEF zoom reset not established' }
+    if ($raw.Contains('Solid surfaces')) { throw 'Search query leaked into report' }
+    $controlResults.Add([ordered]@{ case=$case.Name; profile=$case.Profile; find_notifications=$r.browser.find_notifications; find_count=$r.browser.find_count; zoom_requests=$r.browser.zoom_requests; zoom_level=$r.browser.zoom_level; report_sha256=(Get-FileHash -Algorithm SHA256 $report).Hash.ToLowerInvariant() })
     Write-Summary 'incomplete'
   }
   & $exe --glyph invalid --no-terminal --benchmark 3s > (Join-Path $output 'invalid-glyph.log') 2>&1

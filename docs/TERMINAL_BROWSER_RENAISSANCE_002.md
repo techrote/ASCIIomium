@@ -60,9 +60,17 @@ randomized padded-stride, coalesced-update and geometry/colour regressions.
 This path still snapshots and composites the entire source; it is not
 complete upstream dirty-region propagation or a proven speedup.
 
+Increment 3 adds explicit Chromium find/next/previous/clear, zoom and
+focused-frame editing commands, an accessible command reminder, and four
+startup render profiles. Search terms and clipboard content are not serialized;
+find callback observations and actual CEF zoom level are retained as scalar
+evidence. Four local flat-ui qualification cases check actual CEF find/clear,
+zoom-in/reset, all profiles and later CLI overrides. Physical clipboard,
+selection, IME and usability remain unqualified.
+
 Open work: font atlas and perceptual colour/contrast modelling, temporal
-coherence, upstream damage propagation, browsing controls,
-multimedia fixtures and a detached integration interface. Actual terminal
+coherence, upstream damage propagation, multimedia fixtures and a broader
+detached integration interface. Actual terminal
 captures, physical startup/restoration, repeated lifecycle, and owner soak
 are not established by this source change. Existing CEF sandbox-disabled
 development posture remains; no public-release claim.

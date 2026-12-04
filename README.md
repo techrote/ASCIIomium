@@ -128,6 +128,30 @@ is an idealized logical reconstruction, not a physical terminal capture.
 Reports identify the actual encoder. Real terminal readability, throughput
 and font coverage require qualification on the target Windows Terminal.
 
+### Browser commands and session rendering profiles
+
+Open the command row with Ctrl+Alt+O. Besides existing navigation commands,
+`find TEXT`, `find-next`, `find-prev`, `find-clear` use Chromium's
+native find-in-page support; `zoom-in`, `zoom-out`, `zoom-reset` use its
+native zoom APIs. `copy`, `cut`, `paste`, `select-all` are explicit
+focused-frame editing requests, not direct OS clipboard access. Type
+`help` for a concise command reminder. No search or clipboard content is
+written to reports. Physical selection, clipboard and IME validation remains
+an owner-terminal gate.
+
+Optional startup profiles (place before explicit overrides; later flags win):
+
+| Profile | Glyph | Colour | Requested cap |
+| --- | --- | --- | --- |
+| text | quadrant | true | 20 |
+| photo | half-block | true | 20 |
+| motion | half-block | 1024 | 30 |
+| art | Braille | 1024 | 20 |
+
+Profiles use box filtering and differential output, and do not automatically
+enable incremental conversion. These are exploratory presets, not measured
+optimal configurations. The default reference remains unchanged.
+
 ### Exact incremental glyph rendering (opt-in)
 
 `--incremental` compares successive composed source snapshots in 32x32

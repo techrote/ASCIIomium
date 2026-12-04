@@ -47,6 +47,19 @@ int main() {
       Require(BrowserCommands::Parse(text).action != BrowserAction::None, "command missing");
     Require(!BrowserCommands::Parse("open javascript:alert(1)").error.empty(), "bad open explained");
     Require(!BrowserCommands::Parse("wat").error.empty(), "unknown command explained");
+    for (const auto* text : {"help", "find-next", "find-prev", "find-clear",
+                             "zoom-in", "zoom-out", "zoom-reset", "copy", "cut", "paste", "select-all"})
+      Require(BrowserCommands::Parse(text).action != BrowserAction::None, "new browser command missing");
+    Require(BrowserCommands::Parse("find  Solid surfaces ").argument == "Solid surfaces", "find query trimmed");
+    Require(!BrowserCommands::Parse("find").error.empty(), "empty find rejected");
+    Require(!BrowserCommands::Parse("find " + std::string(513, 'x')).error.empty(), "oversized find rejected");
+    Require(!BrowserCommands::Parse("find abc\nxyz").error.empty(), "control in find rejected");
+    Require(feed("\x1b\x0f") && commands.active(), "find command row");
+    Require(feed("find Solid surfaces") && feed("\r") && command.action == BrowserAction::Find &&
+            command.argument == "Solid surfaces", "find query via real VT");
+    Require(!commands.active(), "find submit dismisses command row");
+    Require(feed("\x1b\x0f") && feed("zoom-in") && feed("\r") &&
+            command.action == BrowserAction::ZoomIn, "zoom command via real VT");
     feed("\x1b\x0f");
     feed("\xc3\xa9");
     feed("\x7f");

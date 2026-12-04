@@ -73,6 +73,7 @@ struct Options {
   int max_frames = 0;
   bool differential_output = false;
   bool compare_emitter = false;
+  std::string render_profile = "reference";
   bool incremental_render = false;
   bool verify_incremental = false;
   int full_repaint_ms = 0;
@@ -258,6 +259,7 @@ void PrintUsage() {
       << "  --fps N                 terminal max FPS, 1..60 (default 20; useful 10/15/20/30)\n"
       << "  --cef-fps N             CEF windowless frame-rate cap, 1..60 (default 60)\n"
       << "  --colors MODE           true|16|256|512|1024 (default 1024)\n"
+      << "  --render-profile NAME   text|photo|motion|art (place before explicit overrides)\n"
       << "  --glyph MODE            halfblock|quadrant|braille (default halfblock)\n"
       << "  --incremental           reuse unchanged composited-source cells (opt-in)\n"
       << "  --verify-incremental    compare each incremental frame to full reference (adds work)\n"
@@ -286,6 +288,8 @@ void PrintUsage() {
       << "  --quiet                 suppress final one-line summary\n"
       << "\nCtrl+Alt+O opens commands; Enter submits, Escape cancels.\n"
       << "Commands: open URL | back | forward | reload | hard-reload | stop | status | repaint | quit\n"
+      << "          find TEXT | find-next | find-prev | find-clear | zoom-in | zoom-out | zoom-reset\n"
+      << "          copy | cut | paste | select-all | help\n"
       << "Ctrl+Alt+Q exits interactive browser mode. Ctrl+C is forwarded to CEF.\n";
 }
 
@@ -326,6 +330,21 @@ bool ParseArgs(int argc, char** argv, Options* options) {
       if (!take_path(&options->downloads) || options->downloads.empty()) return false;
     } else if (arg == "--private") {
       options->private_mode = true;
+    } else if (arg == "--render-profile") {
+      if (!take_string(&options->render_profile)) return false;
+      using asciiomium::render::GlyphMode;
+      using asciiomium::render::ColorMode;
+      if (options->render_profile == "text") {
+        options->glyph_mode = GlyphMode::Quadrant; options->color_mode = ColorMode::TrueColor; options->fps = 20;
+      } else if (options->render_profile == "photo") {
+        options->glyph_mode = GlyphMode::HalfBlock; options->color_mode = ColorMode::TrueColor; options->fps = 20;
+      } else if (options->render_profile == "motion") {
+        options->glyph_mode = GlyphMode::HalfBlock; options->color_mode = ColorMode::Rgb1024; options->fps = 30;
+      } else if (options->render_profile == "art") {
+        options->glyph_mode = GlyphMode::Braille; options->color_mode = ColorMode::Rgb1024; options->fps = 20;
+      } else return false;
+      options->filter = asciiomium::render::SamplingFilter::BoxAverage;
+      options->differential_output = true;
     } else if (arg == "--width") {
       if (!take_int(1, 8192, &options->width)) return false;
     } else if (arg == "--height") {
@@ -773,7 +792,16 @@ void WriteReport(const std::filesystem::path& path,
       << ",\"completed_downloads\":" << evidence.browser_status.completed_downloads
       << ",\"denied_protocols\":" << evidence.browser_status.denied_protocols
       << ",\"denied_certificates\":" << evidence.browser_status.denied_certificates
-      << ",\"denied_dialogs\":" << evidence.browser_status.denied_dialogs << "},\n"
+      << ",\"denied_dialogs\":" << evidence.browser_status.denied_dialogs
+      << ",\"find_active\":" << (evidence.browser_status.find_active ? "true" : "false")
+      << ",\"find_final\":" << (evidence.browser_status.find_final ? "true" : "false")
+      << ",\"find_count\":" << (evidence.browser_status.find_count < 0 ? "null" : std::to_string(evidence.browser_status.find_count))
+      << ",\"find_ordinal\":" << (evidence.browser_status.find_ordinal < 0 ? "null" : std::to_string(evidence.browser_status.find_ordinal))
+      << ",\"find_requests\":" << evidence.browser_status.find_requests
+      << ",\"find_notifications\":" << evidence.browser_status.find_notifications
+      << ",\"zoom_requests\":" << evidence.browser_status.zoom_requests
+      << ",\"zoom_level\":" << (evidence.browser_status.zoom_observed ? std::to_string(evidence.browser_status.zoom_level) : "null")
+      << ",\"editing_requests\":" << evidence.browser_status.editing_requests << "},\n"
       << "  \"exit_reason\":\"" << JsonEscape(evidence.exit_reason) << "\",\n"
       << "  \"sandbox\":\"disabled-temporary-direct-executable-bootstrap\",\n"
       << "  \"load\":{\"complete\":"
@@ -806,6 +834,7 @@ void WriteReport(const std::filesystem::path& path,
       << ",\"fit_mode\":\""
       << asciiomium::geometry::FitModeName(options.fit_mode)
       << "\",\"cell_aspect\":" << options.cell_aspect
+      << ",\"render_profile\":\"" << options.render_profile << "\""
       << ",\"incremental\":" << (options.incremental_render ? "true" : "false")
       << ",\"incremental_verify\":" << (options.verify_incremental ? "true" : "false")
       << ",\"incremental_sampled_cells\":" << evidence.incremental_sampled_cells

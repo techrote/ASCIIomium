@@ -90,13 +90,35 @@ BrowserCommand BrowserCommands::Parse(std::string_view text) {
   if (text == "status") return {BrowserAction::Status, {}, {}};
   if (text == "repaint") return {BrowserAction::Repaint, {}, {}};
   if (text == "quit") return {BrowserAction::Quit, {}, {}};
+  if (text == "help") return {BrowserAction::Help, {}, {}};
+  if (text == "find-next") return {BrowserAction::FindNext, {}, {}};
+  if (text == "find-prev") return {BrowserAction::FindPrevious, {}, {}};
+  if (text == "find-clear") return {BrowserAction::FindClear, {}, {}};
+  if (text == "zoom-in") return {BrowserAction::ZoomIn, {}, {}};
+  if (text == "zoom-out") return {BrowserAction::ZoomOut, {}, {}};
+  if (text == "zoom-reset") return {BrowserAction::ZoomReset, {}, {}};
+  if (text == "copy") return {BrowserAction::Copy, {}, {}};
+  if (text == "cut") return {BrowserAction::Cut, {}, {}};
+  if (text == "paste") return {BrowserAction::Paste, {}, {}};
+  if (text == "select-all") return {BrowserAction::SelectAll, {}, {}};
+  if (text == "find" || text.starts_with("find ")) {
+    text.remove_prefix(4);
+    while (!text.empty() && text.front() == ' ') text.remove_prefix(1);
+    if (text.empty() || text.size() > kMaximumFindBytes ||
+        std::any_of(text.begin(), text.end(), [](unsigned char c) {
+          return c < 0x20 || c == 0x7f;
+        })) {
+      return {BrowserAction::None, {}, "Find requires 1..512 bytes of text."};
+    }
+    return {BrowserAction::Find, std::string(text), {}};
+  }
   if (text.starts_with("open ")) {
     text.remove_prefix(5);
     while (!text.empty() && text.front() == ' ') text.remove_prefix(1);
     if (IsAllowedNavigation(text)) return {BrowserAction::Open, std::string(text), {}};
     return {BrowserAction::None, {}, "Open requires http://, https://, file:/// or about:blank"};
   }
-  return {BrowserAction::None, {}, "Commands: open URL | back | forward | reload | hard-reload | stop | status | repaint | quit"};
+  return {BrowserAction::None, {}, "Unknown command. Type help; see --help for the complete command list."};
 }
 
 bool BrowserCommands::Handle(const input::KeyboardEvent& event,
