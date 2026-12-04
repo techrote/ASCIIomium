@@ -14,7 +14,7 @@ import tempfile
 import zipfile
 
 FIXTURE_FILES = {"common.css", "common.js", "index.html", "flat-ui.html", "colour-ramps.html",
-                 "raster-imagery.html", "motion-scroll.html", "input-focus.html"}
+                 "raster-imagery.html", "motion-scroll.html", "input-focus.html", "creative-lab.html", "creative-motion.webm"}
 PACKAGE_FILES = {"asciiomium.exe", "asciiomium_live.exe", "browse.cmd", "README.txt",
                  "PROVENANCE.json", "cef-lock.json", "verify_package.py"}
 NOTICES = {"licenses/CEF-LICENSE.txt", "licenses/CEF-CREDITS.html"}
@@ -158,7 +158,7 @@ def smoke(directory: Path, outside: Path, provenance: dict, evidence: dict) -> N
             raise ValueError("extracted version/ABI/source check failed: " + binary + "\n" + process.stdout + process.stderr)
         versions[binary] = process.stdout.strip()
     results = evidence["fixtures"] = []
-    for fixture, duration in (("flat-ui", "2200"), ("motion-scroll", "3000")):
+    for fixture, duration in (("flat-ui", "2200"), ("motion-scroll", "3000"), ("creative-lab", "5000")):
         report = outside / (fixture + ".json")
         command = [str(directory / "asciiomium_live.exe"), "--private", "--fixture", fixture,
                    "--no-terminal", "--quiet", "--duration-ms", duration, "--report", str(report)]
@@ -181,7 +181,7 @@ def smoke(directory: Path, outside: Path, provenance: dict, evidence: dict) -> N
             raise ValueError("extracted browser produced no valid report")
         if not (result["load"]["complete"] and result["runtime"]["closed_cleanly"] and result["browser"]["profile_cleanup"] and result["fixture_resolution"] == "executable-relative" and result["scheduler"]["rendered_frames"] > 0):
             raise ValueError("extracted runtime/fixture/cleanup evidence failed")
-        if fixture == "motion-scroll" and result["source"]["view_paint_count"] < 10:
+        if fixture in ("motion-scroll", "creative-lab") and result["source"]["view_paint_count"] < 10:
             raise ValueError("packaged animation did not paint repeatedly")
     if inventory(directory) != before:
         raise ValueError("browser wrote cache/profile/log data into package")

@@ -132,13 +132,15 @@ link.addEventListener('click',e=>{
 });
 requestAnimationFrame(()=>requestAnimationFrame(()=>{if(stage===0)document.title='READY:download';}));
 </script>'''
+        elif path in ("/creative-lab.html", "/creative-motion.webm"):
+            body = (ROOT / "fixtures/web" / path[1:]).read_bytes()
         elif path == "/download":
             body = PAYLOAD
         else:
             name = path.strip("/") or "a"
             body = f'<!doctype html><title>PAGE:{name}:{request_count}</title><h1>{name}</h1>'.encode()
         self.send_response(200)
-        self.send_header("Content-Type", "application/octet-stream" if path == "/download" else "text/html; charset=utf-8")
+        self.send_header("Content-Type", "application/octet-stream" if path == "/download" else ("video/webm" if path == "/creative-motion.webm" else "text/html; charset=utf-8"))
         if path == "/download":
             # The remote name must never control an on-disk path.
             self.send_header("Content-Disposition", 'attachment; filename="../../remote-name.exe"')
@@ -332,6 +334,8 @@ def main() -> None:
             files = sorted(p for p in download.rglob("*") if p.is_file())
             assert len(files) == 1 and files[0].name == "download.bin" and files[0].read_bytes() == PAYLOAD, "download bytes/path do not match controlled destination"
             results.append({"name": "download-byte-integrity", "passed": True, "bytes": len(PAYLOAD), "remote_filename_ignored": True})
+            creative = run("creative-capabilities", "creative", ["--private"])
+            assert creative["probe"]["creative_result"].startswith("canvas=pass;video=pass;audio=pass;")
             run("untrusted-TLS", "tls", ["--private"], base=secure)
             phases = ["ready", "before-created", "navigation-requested", "held-load", "resize-requested"] * 2
             for index, phase in enumerate(phases[:args.lifecycle_cycles]):

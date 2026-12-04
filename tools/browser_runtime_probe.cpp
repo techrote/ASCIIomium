@@ -121,9 +121,9 @@ int Probe(int argc, char** argv, const CefMainArgs& main_args, CefRefPtr<CefApp>
   Require(LoopbackOrigin(origin),
           "qualification probe is restricted to loopback fixtures");
   Require(!scenario.empty() && !report.empty(), "scenario and report required");
-  constexpr std::array<std::string_view, 14> scenarios{
+  constexpr std::array<std::string_view, 15> scenarios{
       "storage-write", "storage-read", "storage-empty", "navigation", "policies",
-      "download-deny", "download-allow", "tls", "hold", "lifecycle-ready",
+      "download-deny", "download-allow", "creative", "tls", "hold", "lifecycle-ready",
       "lifecycle-before-created", "lifecycle-navigation-requested", "lifecycle-held-load",
       "lifecycle-resize-requested"};
   Require(std::find(scenarios.begin(), scenarios.end(), std::string_view(scenario)) != scenarios.end(),
@@ -152,6 +152,7 @@ int Probe(int argc, char** argv, const CefMainArgs& main_args, CefRefPtr<CefApp>
   if (scenario.starts_with("storage-")) path = "/storage?mode=" + scenario.substr(8);
   else if (scenario.starts_with("download-")) path = "/download-page";
   else if (scenario == "policies") path = "/policies";
+  else if (scenario == "creative") path = "/creative-lab.html";
   else if (scenario == "lifecycle-held-load") path = "/lifecycle-held/" + run_id;
   else path = "/a";
   Require(CefBrowserHost::CreateBrowser(window, client, origin + path,
@@ -163,6 +164,7 @@ int Probe(int argc, char** argv, const CefMainArgs& main_args, CefRefPtr<CefApp>
   bool download_hover_observed = false;
   bool download_press_observed = false;
   bool download_click_observed = false;
+  std::string creative_result = "not-run";
   std::string lifecycle_phase;
   bool phase_reached = false;
   std::uint64_t resize_baseline_generation = 0;
@@ -329,6 +331,27 @@ int Probe(int argc, char** argv, const CefMainArgs& main_args, CefRefPtr<CefApp>
         Require(client->Status().completed_downloads == 0, "denied download completed");
       }
       // Python additionally checks actual file contents and no writes on denial.
+    } else if (scenario == "creative") {
+      // Only this bounded loopback fixture can contribute capability evidence.
+      Require(PumpUntil(client, [&] {
+        return client->load_complete() && client->MainTitle().starts_with("CREATIVE:canvas=");
+      }, 20000), "creative capability observations did not settle");
+      const auto title = client->MainTitle();
+      const std::string prefix = "CREATIVE:canvas=pass;video=pass;audio=pass;webgl=";
+      bool valid = false;
+      for (const auto* gl : {"pass", "unavailable"}) {
+        for (const auto* gpu : {"pass", "unavailable"}) {
+          if (title == prefix + gl + ";webgpu=" + gpu) valid = true;
+        }
+      }
+      // The page reports failure/timeout separately from an absent capability.
+      // Never serialize an arbitrary document title.
+      creative_result = valid ? title.substr(9) : "invalid-or-failed";
+      Require(valid, "creative Canvas/video/audio or supported GPU check failed");
+      Require(PumpUntil(client, [&] {
+        return frames->SnapshotState().view_generation >= 3;
+      }), "creative fixture did not produce successive OSR paints");
+      ++verified_transitions;
     } else if (scenario == "tls") {
       Require(PumpUntil(client, [&] { return client->load_error_code() != 0; }), "invalid TLS certificate was not rejected");
       Require(!client->MainTitle().starts_with("PAGE:"), "untrusted HTTPS page executed");
@@ -389,6 +412,7 @@ int Probe(int argc, char** argv, const CefMainArgs& main_args, CefRefPtr<CefApp>
       << ",\"download_hover_observed\":" << (download_hover_observed ? "true" : "false")
       << ",\"download_press_observed\":" << (download_press_observed ? "true" : "false")
       << ",\"download_click_observed\":" << (download_click_observed ? "true" : "false")
+      << ",\"creative_result\":\"" << creative_result << "\"
       << ",\"denied_popups\":" << status.denied_popups
       << ",\"denied_permissions\":" << status.denied_permissions
       << ",\"denied_media\":" << status.denied_media

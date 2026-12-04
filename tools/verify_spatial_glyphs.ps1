@@ -25,6 +25,7 @@ $results = [System.Collections.Generic.List[object]]::new()
 $incrementalResults = [System.Collections.Generic.List[object]]::new()
 $controlResults = [System.Collections.Generic.List[object]]::new()
 $visualResults = [System.Collections.Generic.List[object]]::new()
+$creativeResults = [System.Collections.Generic.List[object]]::new()
 $summaryPath = Join-Path $output 'summary.json'
 # Write an incomplete checkpoint before the first run and after each success.
 # A failed run retains previous observations, native logs and any partial files.
@@ -44,6 +45,7 @@ function Write-Summary([string]$status, [string]$failure = '') {
     incremental_cases = $incrementalResults.ToArray()
     browser_control_cases = $controlResults.ToArray()
     visual_experiment_cases = $visualResults.ToArray()
+    creative_cases = $creativeResults.ToArray()
   } | ConvertTo-Json -Depth 16 | Set-Content -Encoding utf8 $summaryPath
 }
 Write-Summary 'incomplete'
@@ -187,6 +189,16 @@ try {
     $visualResults.Add([ordered]@{case=$case.Name; renderer=$r.renderer; conversion=$r.telemetry.timing.conversion; report_sha256=(Get-FileHash -Algorithm SHA256 $report).Hash.ToLowerInvariant(); svg_sha256=(Get-FileHash -Algorithm SHA256 $svg).Hash.ToLowerInvariant(); vt_sha256=(Get-FileHash -Algorithm SHA256 $vt).Hash.ToLowerInvariant()})
     Write-Summary 'incomplete'
   }
+  # Actual animated creative application through live OSR and VT conversion.
+  $report = Join-Path $output 'creative-lab.json'
+  $svg = Join-Path $output 'creative-lab.svg'
+  $vt = Join-Path $output 'creative-lab.vt'
+  & $exe --private --fixture creative-lab --render-profile motion --width 640 --height 360 --columns 160 --rows 50 --fps 30 --cef-fps 60 --emitter differential --compare-emitter --benchmark 6s --no-terminal --quiet --report $report --evidence-svg $svg --vt-output $vt > (Join-Path $output 'creative-lab.log') 2>&1
+  if ($LASTEXITCODE -ne 0) { throw 'Creative live presentation failed' }
+  $r = Get-Content -Raw $report | ConvertFrom-Json
+  if (-not $r.load.complete -or -not $r.runtime.closed_cleanly -or -not $r.browser.profile_cleanup -or $r.telemetry.identity.source_revision -ne $revision -or $r.telemetry.identity.source_tree -ne $tree -or $r.telemetry.identity.source_dirty -or $r.telemetry.configuration.fixture_manifest_sha256 -ne $fixtureHash -or $r.telemetry.configuration.fixture_id -ne 'creative-lab' -or $r.telemetry.output.rendered_frames -lt 3) { throw 'Creative live identity, progression or lifecycle failed' }
+  $creativeResults.Add([ordered]@{fixture='creative-lab'; telemetry=$r.telemetry; report_sha256=(Get-FileHash -Algorithm SHA256 $report).Hash.ToLowerInvariant(); svg_sha256=(Get-FileHash -Algorithm SHA256 $svg).Hash.ToLowerInvariant(); vt_sha256=(Get-FileHash -Algorithm SHA256 $vt).Hash.ToLowerInvariant()})
+  Write-Summary 'incomplete'
   & $exe --glyph invalid --no-terminal --benchmark 3s > (Join-Path $output 'invalid-glyph.log') 2>&1
   if ($LASTEXITCODE -ne 2) { throw 'Invalid glyph CLI option was accepted' }
   Write-Summary 'pass'

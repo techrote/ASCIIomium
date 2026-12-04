@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CREATIVE:pending</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#101a2b;color:#e6f0ff;font:14px system-ui,sans-serif}header{display:flex;align-items:center;justify-content:space-between;padding:10px;background:#243b59}h1{font-size:20px;margin:0}main{padding:10px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.card{border:1px solid #456580;background:#16263e;padding:8px;border-radius:6px;overflow:hidden}.card h2{font-size:14px;margin:0 0 6px}canvas,video{display:block;width:100%;height:74px;object-fit:contain;background:#060b15;image-rendering:pixelated}label{display:flex;justify-content:space-between;gap:4px}button{background:#c7e9ff;color:#13213a;border:0;border-radius:4px;padding:6px 9px;margin:2px;cursor:pointer}button:focus-visible,input:focus-visible{outline:2px solid #ffb951}#status{white-space:pre-wrap;overflow-wrap:anywhere;font:11px monospace}svg{height:24px;width:100%}a{color:#bee7ff}
+</style></head><body>
+<header><h1>Creative terminal lab</h1><a href="index.html">Fixtures</a></header>
+<main>
+<section class="card"><h2>Animated Canvas field</h2><canvas id="field" width="160" height="74"></canvas><label>Phase <input id="phase" type="range" min="0" max="100" value="30"></label></section>
+<section class="card"><h2>Bundled VP8 video</h2><video id="clip" width="160" height="74" muted playsinline loop preload="auto" src="creative-motion.webm"></video><button id="videoToggle">Pause / play</button></section>
+<section class="card"><h2>WebGL / WebGPU</h2><canvas id="gl" width="100" height="28"></canvas><canvas id="gpu" width="100" height="28"></canvas></section>
+<section class="card"><h2>Local note synthesizer</h2><div id="keys"><button data-note="261.6256">C</button><button data-note="329.6276">E</button><button data-note="391.9954">G</button><button data-note="523.2511">C5</button></div><svg viewBox="0 0 200 24"><path d="M0 12 Q12 0 25 12 T50 12 T75 12 T100 12 T125 12 T150 12 T175 12 T200 12" fill="none" stroke="#82ecbd" stroke-width="2"/></svg><div id="audioNote">Click a note to activate audio.</div></section>
+<section class="card" style="grid-column:1/-1"><h2>Capability observations</h2><div id="status" aria-live="polite"></div></section>
+</main><script>
+'use strict';
+const frozen=new URLSearchParams(location.search).get('freeze')==='1';
+const state={canvas:'pending',video:'pending',audio:'pending',webgl:'pending',webgpu:'pending'};
+const byId=id=>document.getElementById(id);
+function publish(){
+  const value=Object.entries(state).map(([k,v])=>k+'='+v).join(';');
+  byId('status').textContent=value;
+  if(Object.values(state).every(x=>x!=='pending')) document.title='CREATIVE:'+value;
+}
+function set(key,value){if(state[key]==='pending'){state[key]=value;publish();}}
+publish();
+const field=byId('field'),ctx=field.getContext('2d');
+let n=0,previous=-1,changed=0;
+function draw(){
+  const phase=Number(byId('phase').value)/10;
+  for(let y=0;y<74;y+=4)for(let x=0;x<160;x+=4){
+    const v=Math.sin(x*.09+n*.13+phase)+Math.cos(y*.15-n*.11)+Math.sin((x+y)*.06+n*.07);
+    ctx.fillStyle='hsl('+((v*58+n*4+200)%360+360)%360+' 78% 48%)';
+    ctx.fillRect(x,y,4,4);
+  }
+  ctx.fillStyle=n%2?'#f8e978':'#254588';ctx.fillRect(0,0,4,4);
+  const pixel=ctx.getImageData(0,0,1,1).data[0];if(previous>=0&&pixel!==previous)changed++;previous=pixel;
+  n++;if(changed>=3)set('canvas','pass');
+  if(!frozen)requestAnimationFrame(draw);
+}
+if(ctx)draw();else set('canvas','fail');
+byId('phase').addEventListener('input',()=>{if(frozen)draw();});
+const clip=byId('clip');
+clip.addEventListener('error',()=>set('video','fail'));
+if(!frozen){
+  const decoded=document.createElement('canvas');decoded.width=32;decoded.height=24;
+  const dc=decoded.getContext('2d');let frames=0,first=null,different=false;
+  function observe(){
+    try{dc.drawImage(clip,0,0);const pixels=dc.getImageData(0,0,32,24).data;
+      if(!first)first=new Uint8ClampedArray(pixels);
+      else if(pixels.some((v,i)=>v!==first[i]))different=true;
+      frames++;if(frames>=3&&different){set('video','pass');return;}
+      clip.requestVideoFrameCallback(observe);
+    }catch(e){set('video','fail');}
+  }
+  if(typeof clip.requestVideoFrameCallback==='function')clip.requestVideoFrameCallback(observe);
+  else set('video','fail');
+  clip.play().catch(()=>set('video','fail'));
+}
+byId('videoToggle').addEventListener('click',()=>{if(clip.paused)clip.play().catch(()=>{});else clip.pause();});
+try{
+  const gl=byId('gl').getContext('webgl',{preserveDrawingBuffer:true});
+  if(!gl)set('webgl','unavailable');
+  else{
+    gl.clearColor(.75,.25,.5,1);gl.clear(gl.COLOR_BUFFER_BIT);
+    const p=new Uint8Array(4);gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,p);
+    set('webgl',Math.abs(p[0]-191)<3&&Math.abs(p[1]-64)<3&&Math.abs(p[2]-128)<3&&p[3]===255&&gl.getError()===gl.NO_ERROR?'pass':'fail');
+  }
+}catch(e){set('webgl','fail');}
+(async()=>{
+  try{
+    if(!navigator.gpu){set('webgpu','unavailable');return;}
+    const adapter=await navigator.gpu.requestAdapter();
+    if(!adapter){set('webgpu','unavailable');return;}
+    let device;
+    try{device=await adapter.requestDevice();}catch(e){set('webgpu','unavailable');return;}
+    const gpu=byId('gpu').getContext('webgpu');
+    if(!gpu){device.destroy();set('webgpu','unavailable');return;}
+    const format=navigator.gpu.getPreferredCanvasFormat();
+    if(format!=='rgba8unorm'&&format!=='bgra8unorm'){set('webgpu','fail');device.destroy();return;}
+    device.pushErrorScope('validation');
+    gpu.configure({device,format,usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.COPY_SRC,alphaMode:'opaque'});
+    const texture=gpu.getCurrentTexture();
+    const buffer=device.createBuffer({size:256,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+    const cmd=device.createCommandEncoder();
+    const pass=cmd.beginRenderPass({colorAttachments:[{view:texture.createView(),clearValue:{r:.25,g:.5,b:.75,a:1},loadOp:'clear',storeOp:'store'}]});pass.end();
+    cmd.copyTextureToBuffer({texture},{buffer,bytesPerRow:256},{width:1,height:1,depthOrArrayLayers:1});
+    device.queue.submit([cmd.finish()]);await buffer.mapAsync(GPUMapMode.READ);
+    const p=new Uint8Array(buffer.getMappedRange());
+    const r=format==='rgba8unorm'?p[0]:p[2],b=format==='rgba8unorm'?p[2]:p[0];
+    const valid=Math.abs(r-64)<3&&Math.abs(p[1]-128)<3&&Math.abs(b-191)<3&&p[3]===255;
+    buffer.unmap();buffer.destroy();
+    const error=await device.popErrorScope();
+    set('webgpu',valid&&!error?'pass':'fail');
+    // Keep the verified device and displayed canvas alive until navigation.
+    window.creativeDevice=device;
+  }catch(e){set('webgpu','fail');}
+})();
+(async()=>{
+  try{
+    const offline=new OfflineAudioContext(1,4096,44100);
+    const osc=offline.createOscillator(),gain=offline.createGain();osc.frequency.value=440;gain.gain.value=.1;
+    osc.connect(gain).connect(offline.destination);osc.start(0);osc.stop(.08);
+    const rendered=await offline.startRendering();const samples=rendered.getChannelData(0);
+    let peak=0;for(const v of samples){if(!Number.isFinite(v)){set('audio','fail');return;}peak=Math.max(peak,Math.abs(v));}
+    set('audio',peak>.08&&peak<=.11?'pass':'fail');
+  }catch(e){set('audio','fail');}
+})();
+let audio=null;
+async function note(frequency){
+  try{audio=audio||new AudioContext();await audio.resume();
+    const osc=audio.createOscillator(),gain=audio.createGain(),t=audio.currentTime;osc.frequency.value=frequency;
+    gain.gain.setValueAtTime(0,t);gain.gain.linearRampToValueAtTime(.08,t+.015);gain.gain.exponentialRampToValueAtTime(.0001,t+.26);
+    osc.connect(gain).connect(audio.destination);osc.start(t);osc.stop(t+.28);
+    byId('audioNote').textContent='Requested '+frequency.toFixed(1)+' Hz; context '+audio.state;
+  }catch(e){byId('audioNote').textContent='Audio output unavailable: '+e.name;}
+}
+byId('keys').addEventListener('click',e=>{const f=Number(e.target.dataset.note);if(e.isTrusted&&Number.isFinite(f)&&f>0)note(f);});
+if(!frozen)setTimeout(()=>{for(const k of Object.keys(state))if(state[k]==='pending')set(k,'timeout');},14000);
+</script></body></html>

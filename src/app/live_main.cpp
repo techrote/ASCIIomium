@@ -264,7 +264,7 @@ std::string_view FilterName(asciiomium::render::SamplingFilter filter) {
 void PrintUsage() {
   std::cout
       << "Usage: asciiomium_live [options]\n"
-      << "  --fixture NAME          index|flat-ui|colour-ramps|raster-imagery|motion-scroll|input-focus\n"
+      << "  --fixture NAME          index|flat-ui|colour-ramps|raster-imagery|motion-scroll|input-focus|creative-lab\n"
       << "  --url URL               explicit URL instead of a bundled fixture\n"
       << "  --profile DIR           persistent profile (default LOCALAPPDATA/ASCIIomium/Profiles/Default)\n"
       << "  --private               isolated disposable profile; cannot combine with --profile\n"
@@ -512,6 +512,7 @@ std::string FixtureFileName(std::string_view fixture) {
   if (fixture == "raster-imagery") return "raster-imagery.html";
   if (fixture == "motion-scroll") return "motion-scroll.html";
   if (fixture == "input-focus") return "input-focus.html";
+  if (fixture == "creative-lab") return "creative-lab.html";
   return {};
 }
 
