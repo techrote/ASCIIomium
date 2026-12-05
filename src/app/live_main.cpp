@@ -145,6 +145,9 @@ struct LiveEvidence {
   std::uint64_t incremental_verified_frames = 0;
   std::uint64_t incremental_inspected_tiles = 0;
   std::uint64_t incremental_changed_tiles = 0;
+  std::uint64_t incremental_identical_source_frames = 0;
+  asciiomium::runtime::TimingSeries incremental_renderer_timing;
+  asciiomium::runtime::TimingSeries incremental_reference_timing;
   std::uint64_t loop_iterations = 0;
   std::uint64_t idle_iterations = 0;
   std::uint64_t input_decoded_events = 0;
@@ -888,7 +891,10 @@ void WriteReport(const std::filesystem::path& path,
       << ",\"incremental_full_frames\":" << evidence.incremental_full_frames
       << ",\"incremental_verified_frames\":" << evidence.incremental_verified_frames
       << ",\"incremental_inspected_tiles\":" << evidence.incremental_inspected_tiles
-      << ",\"incremental_changed_tiles\":" << evidence.incremental_changed_tiles << "},\n"
+      << ",\"incremental_changed_tiles\":" << evidence.incremental_changed_tiles
+      << ",\"incremental_identical_source_frames\":" << evidence.incremental_identical_source_frames
+      << ",\"incremental_renderer_timing_ms\":" << TimingJson(evidence.incremental_renderer_timing)
+      << ",\"incremental_reference_timing_ms\":" << TimingJson(evidence.incremental_reference_timing) << "},\n"
       << "  \"geometry\":{\"generation\":" << evidence.geometry_generation
       << ",\"sample_columns\":" << evidence.sample_columns
       << ",\"sample_rows\":" << evidence.sample_rows
@@ -1627,18 +1633,32 @@ int BrowserProcessMain(const Options& options, const CefMainArgs& main_args,
           composed.bgra.data(), composed.width, composed.height,
           static_cast<std::size_t>(composed.width) * 4u,
           asciiomium::render::PixelFormat::BGRA8};
+      // Pair renderer timings on the exact same composed BGRA buffer. The
+      // full-reference verification pass is timed separately; it is never
+      // counted as part of the measured incremental renderer operation.
+      const auto renderer_started = options.telemetry_enabled && options.incremental_render
+          ? Clock::now() : Clock::time_point{};
       auto terminal_frame = options.incremental_render
           ? incremental.Render(source_view, *viewport_snapshot.transform, options.glyph_mode, render_config)
           : asciiomium::render::RenderGlyphs(source_view, *viewport_snapshot.transform, options.glyph_mode, render_config);
       if (options.incremental_render) {
+        const auto renderer_finished = options.telemetry_enabled ? Clock::now() : Clock::time_point{};
         const auto stats = incremental.stats();
+        if (options.telemetry_enabled)
+          evidence.incremental_renderer_timing.AddMilliseconds(Milliseconds(renderer_started, renderer_finished));
         if (options.verify_incremental) {
+          const auto reference_started = options.telemetry_enabled ? Clock::now() : Clock::time_point{};
           const auto reference = asciiomium::render::RenderGlyphs(
               source_view, *viewport_snapshot.transform, options.glyph_mode, render_config);
+          const auto reference_finished = options.telemetry_enabled ? Clock::now() : Clock::time_point{};
           if (terminal_frame != reference)
             throw std::runtime_error("incremental renderer differs from full reference");
+          if (options.telemetry_enabled)
+            evidence.incremental_reference_timing.AddMilliseconds(Milliseconds(reference_started, reference_finished));
           ++evidence.incremental_verified_frames;
         }
+        if (stats.inspected_tiles > 0 && stats.changed_tiles == 0 && stats.reused_cells == terminal_frame.size())
+          ++evidence.incremental_identical_source_frames;
         evidence.incremental_sampled_cells += stats.sampled_cells;
         evidence.incremental_reused_cells += stats.reused_cells;
         evidence.incremental_full_frames += stats.full_render ? 1 : 0;

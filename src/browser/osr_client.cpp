@@ -474,9 +474,16 @@ void OsrClient::OnFindResult(CefRefPtr<CefBrowser> browser, int identifier,
       matches = status_.find_count;
       active = status_.find_ordinal;
     }
-    if (matches >= 0)
-      Notice("Find " + std::to_string(std::max(active, 0)) + "/" +
+    // The pinned CEF find_handler_unittest.cc expects zero-based ordinals
+    // (including 0 for the unique match and 0 for no matches). Preserve
+    // the raw callback in evidence, but display a one-based position only
+    // for an in-range match. Do not turn absent or invalid data into a hit.
+    if (matches >= 0) {
+      const auto position = matches == 0 ? std::string("0")
+          : active >= 0 && active < matches ? std::to_string(active + 1) : std::string("?");
+      Notice("Find " + position + "/" +
              std::to_string(matches) + (final ? "" : " (searching)"));
+    }
   });
 }
 

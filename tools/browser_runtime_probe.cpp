@@ -337,17 +337,31 @@ int Probe(int argc, char** argv, const CefMainArgs& main_args, CefRefPtr<CefApp>
         return client->load_complete() && client->MainTitle().starts_with("CREATIVE:canvas=");
       }, 20000), "creative capability observations did not settle");
       const auto title = client->MainTitle();
-      const std::string prefix = "CREATIVE:canvas=pass;video=pass;audio=pass;webgl=";
-      bool valid = false;
-      for (const auto* gl : {"pass", "unavailable"}) {
-        for (const auto* gpu : {"pass", "unavailable"}) {
-          if (title == prefix + gl + ";webgpu=" + gpu) valid = true;
+      // Preserve a strict bounded vocabulary of all five capability outcomes,
+      // including adverse evidence. Never serialize an arbitrary page title.
+      std::string_view rest(title);
+      bool syntax = rest.starts_with("CREATIVE:");
+      if (syntax) rest.remove_prefix(9);
+      bool valid = syntax;
+      for (const auto* key : {"canvas=", "video=", "audio=", "webgl=", "webgpu="}) {
+        if (!syntax || !rest.starts_with(key)) { syntax = false; break; }
+        rest.remove_prefix(std::char_traits<char>::length(key));
+        const auto delimiter = rest.find(';');
+        const auto value = rest.substr(0, delimiter);
+        if (value != "pass" && value != "fail" && value != "timeout" &&
+            value != "unavailable") { syntax = false; break; }
+        const bool gpu = std::string_view(key).starts_with("web");
+        valid = valid && (value == "pass" || (gpu && value == "unavailable"));
+        if (std::string_view(key) == "webgpu=") {
+          if (delimiter != std::string_view::npos) syntax = false;
+          rest = {};
+        } else {
+          if (delimiter == std::string_view::npos) { syntax = false; break; }
+          rest.remove_prefix(delimiter + 1);
         }
       }
-      // The page reports failure/timeout separately from an absent capability.
-      // Never serialize an arbitrary document title.
-      creative_result = valid ? title.substr(9) : "invalid-or-failed";
-      Require(valid, "creative Canvas/video/audio or supported GPU check failed");
+      creative_result = syntax ? title.substr(9) : "invalid-or-failed";
+      Require(syntax && valid, "creative capability result: " + creative_result);
       Require(PumpUntil(client, [&] {
         return frames->SnapshotState().view_generation >= 3;
       }), "creative fixture did not produce successive OSR paints");
@@ -412,7 +426,7 @@ int Probe(int argc, char** argv, const CefMainArgs& main_args, CefRefPtr<CefApp>
       << ",\"download_hover_observed\":" << (download_hover_observed ? "true" : "false")
       << ",\"download_press_observed\":" << (download_press_observed ? "true" : "false")
       << ",\"download_click_observed\":" << (download_click_observed ? "true" : "false")
-      << ",\"creative_result\":\"" << creative_result << "\"
+      << ",\"creative_result\":\"" << creative_result << "\""
       << ",\"denied_popups\":" << status.denied_popups
       << ",\"denied_permissions\":" << status.denied_permissions
       << ",\"denied_media\":" << status.denied_media

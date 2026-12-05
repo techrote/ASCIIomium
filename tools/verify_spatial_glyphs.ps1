@@ -23,6 +23,7 @@ $cases = @(
 $encoders = @{ halfblock='halfblock-u2580'; quadrant='quadrant-2x2'; braille='braille-2x4' }
 $results = [System.Collections.Generic.List[object]]::new()
 $incrementalResults = [System.Collections.Generic.List[object]]::new()
+$staticResults = [System.Collections.Generic.List[object]]::new()
 $controlResults = [System.Collections.Generic.List[object]]::new()
 $visualResults = [System.Collections.Generic.List[object]]::new()
 $creativeResults = [System.Collections.Generic.List[object]]::new()
@@ -43,6 +44,7 @@ function Write-Summary([string]$status, [string]$failure = '') {
     svg_scope = 'Ideal binary mask coverage; not measured font coverage or physical terminal capture.'
     cases = $results.ToArray()
     incremental_cases = $incrementalResults.ToArray()
+    static_repeat_cases = $staticResults.ToArray()
     browser_control_cases = $controlResults.ToArray()
     visual_experiment_cases = $visualResults.ToArray()
     creative_cases = $creativeResults.ToArray()
@@ -137,7 +139,23 @@ try {
     $n = $r.telemetry.output.rendered_frames
     if (-not $r.runtime.closed_cleanly -or -not $r.browser.profile_cleanup -or $n -lt 2 -or $r.telemetry.identity.source_revision -ne $revision -or $r.telemetry.identity.source_tree -ne $tree -or $r.telemetry.identity.source_dirty) { throw "Incremental CEF identity/lifecycle failed: $mode" }
     if (-not $r.renderer.incremental -or -not $r.renderer.incremental_verify -or $r.renderer.incremental_verified_frames -ne $n -or ($r.renderer.incremental_sampled_cells + $r.renderer.incremental_reused_cells) -ne ($n * 160 * 50)) { throw "Incremental accounting failed: $mode" }
+    if ($r.renderer.incremental_renderer_timing_ms.sample_count -ne $n -or $r.renderer.incremental_reference_timing_ms.sample_count -ne $n -or $r.renderer.incremental_renderer_timing_ms.mean_ms -le 0 -or $r.renderer.incremental_reference_timing_ms.mean_ms -le 0) { throw "Missing paired renderer timing: $mode" }
     $incrementalResults.Add([ordered]@{ glyph=$mode; frames=$n; renderer=$r.renderer; report_sha256=(Get-FileHash -Algorithm SHA256 $report).Hash.ToLowerInvariant() })
+    Write-Summary 'incomplete'
+  }
+  # Forced repeated rendering of a frozen local fixture: a complete identical
+  # source snapshot must reuse all cells and remain equal to the full oracle.
+  # This witnesses exact static stability, not motion-perception stability.
+  foreach ($mode in @('halfblock','quadrant','braille','atlas')) {
+    $report = Join-Path $output "static-repeat-$mode.json"
+    $log = Join-Path $output "static-repeat-$mode.log"
+    & $exe --private --fixture flat-ui --freeze --glyph $mode --verify-incremental --width 640 --height 360 --columns 120 --rows 40 --fps 20 --cef-fps 60 --emitter differential --full-repaint-ms 250 --benchmark 5s --no-terminal --quiet --report $report > $log 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "Static repeat failed: $mode" }
+    $r = Get-Content -Raw $report | ConvertFrom-Json
+    $n = $r.telemetry.output.rendered_frames
+    if (-not $r.load.complete -or -not $r.runtime.closed_cleanly -or -not $r.browser.profile_cleanup -or $r.telemetry.identity.source_revision -ne $revision -or $r.telemetry.identity.source_tree -ne $tree -or $r.telemetry.identity.source_dirty -or $r.renderer.incremental_verified_frames -ne $n -or $r.renderer.incremental_identical_source_frames -lt 3) { throw "Static repeat identity/stability failed: $mode" }
+    if ($r.renderer.incremental_renderer_timing_ms.sample_count -ne $n -or $r.renderer.incremental_reference_timing_ms.sample_count -ne $n) { throw "Static repeat timing incomplete: $mode" }
+    $staticResults.Add([ordered]@{glyph=$mode;frames=$n;renderer=$r.renderer;report_sha256=(Get-FileHash -Algorithm SHA256 $report).Hash.ToLowerInvariant()})
     Write-Summary 'incomplete'
   }
   # Explicit commands on a bundled local fixture, through the actual VT parser
@@ -160,7 +178,10 @@ try {
     $r = $raw | ConvertFrom-Json
     if (-not $r.runtime.closed_cleanly -or -not $r.browser.profile_cleanup -or -not $r.load.complete -or $r.telemetry.identity.source_revision -ne $revision -or $r.telemetry.identity.source_tree -ne $tree -or $r.telemetry.identity.source_dirty) { throw "Browser command identity/lifecycle: $($case.Name)" }
     if ($r.renderer.render_profile -ne $case.Profile -or $r.renderer.glyph_encoder -ne $case.Encoder -or $r.renderer.max_fps -ne 20) { throw "Render profile or explicit override not applied: $($case.Name)" }
-    if ($case.Name -eq 'find' -and (-not $r.browser.find_active -or -not $r.browser.find_final -or $r.browser.find_count -lt 1 -or $r.browser.find_ordinal -lt 1 -or $r.browser.find_requests -ne 1)) { throw 'Native Chromium find result not established' }
+    # Pinned CEF f059e67 tests/ceftests/find_handler_unittest.cc explicitly
+    # expects ordinal 0 for a unique match. Require the actual exact count,
+    # final callback and zero-based ordinal rather than a one-based assumption.
+    if ($case.Name -eq 'find' -and (-not $r.browser.find_active -or -not $r.browser.find_final -or $r.browser.find_count -ne 1 -or $null -eq $r.browser.find_ordinal -or $r.browser.find_ordinal -ne 0 -or $r.browser.find_requests -ne 1 -or $r.browser.find_notifications -lt 1)) { throw 'Native Chromium find result not established' }
     if ($case.Name -eq 'find-clear' -and ($r.browser.find_active -or $null -ne $r.browser.find_count -or $r.browser.find_requests -ne 1)) { throw 'Find clear not established' }
     if ($case.Name -eq 'zoom-in' -and ($r.browser.zoom_requests -ne 1 -or $r.browser.zoom_level -le 0)) { throw 'CEF zoom-in not established' }
     if ($case.Name -eq 'zoom-reset' -and ($r.browser.zoom_requests -ne 2 -or $null -eq $r.browser.zoom_level -or [Math]::Abs($r.browser.zoom_level) -gt 0.00001)) { throw 'CEF zoom reset not established' }
