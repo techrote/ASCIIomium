@@ -139,7 +139,7 @@ try {
     $n = $r.telemetry.output.rendered_frames
     if (-not $r.runtime.closed_cleanly -or -not $r.browser.profile_cleanup -or $n -lt 2 -or $r.telemetry.identity.source_revision -ne $revision -or $r.telemetry.identity.source_tree -ne $tree -or $r.telemetry.identity.source_dirty) { throw "Incremental CEF identity/lifecycle failed: $mode" }
     if (-not $r.renderer.incremental -or -not $r.renderer.incremental_verify -or $r.renderer.incremental_verified_frames -ne $n -or ($r.renderer.incremental_sampled_cells + $r.renderer.incremental_reused_cells) -ne ($n * 160 * 50)) { throw "Incremental accounting failed: $mode" }
-    if ($r.renderer.incremental_renderer_timing_ms.sample_count -ne $n -or $r.renderer.incremental_reference_timing_ms.sample_count -ne $n -or $r.renderer.incremental_renderer_timing_ms.mean_ms -le 0 -or $r.renderer.incremental_reference_timing_ms.mean_ms -le 0) { throw "Missing paired renderer timing: $mode" }
+    if ($r.renderer.incremental_renderer_timing_ms.sample_count -ne $n -or $r.renderer.incremental_reference_timing_ms.sample_count -ne $n -or $r.renderer.incremental_renderer_timing_ms.average_ms -le 0 -or $r.renderer.incremental_reference_timing_ms.average_ms -le 0) { throw "Missing paired renderer timing: $mode" }
     $incrementalResults.Add([ordered]@{ glyph=$mode; frames=$n; renderer=$r.renderer; report_sha256=(Get-FileHash -Algorithm SHA256 $report).Hash.ToLowerInvariant() })
     Write-Summary 'incomplete'
   }
