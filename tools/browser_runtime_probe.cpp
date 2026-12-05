@@ -161,6 +161,14 @@ int Probe(int argc, char** argv, const CefMainArgs& main_args, CefRefPtr<CefApp>
   bool passed = false;
   std::string failure;
   int verified_transitions = 0;
+  // Probe-only evidence. Store bounded scalar observations, not URLs/titles
+  // or error strings, and retain the final sample even on a timeout.
+  bool recovery_attempted = false;
+  bool recovery_title_matches = false, recovery_address_matches = false;
+  bool recovery_load_complete = false, recovery_idle = false;
+  bool recovery_error_text_empty = false, recovery_failed_url_empty = false;
+  int recovery_previous_error = 0, recovery_http_status = 0, recovery_error_code = 0;
+  std::uint64_t recovery_observations = 0;
   bool download_hover_observed = false;
   bool download_press_observed = false;
   bool download_click_observed = false;
@@ -254,14 +262,31 @@ int Probe(int argc, char** argv, const CefMainArgs& main_args, CefRefPtr<CefApp>
       navigate("open " + origin + "/redirect"); wait_page("PAGE:a:");
       navigate("open " + origin + "/network-error");
       Require(PumpUntil(client, [&] { return client->load_error_code() != 0; }), "network failure not reported");
-      // A distinct page marker proves recovery did not accept retained title
-      // state from an earlier visit to /b while Chromium schedules navigation.
-      navigate("open " + origin + "/recovered"); wait_page("PAGE:recovered:");
-      Require(client->Status().url == origin + "/recovered" &&
-              client->http_status_code() == 200,
-              "recovery did not commit the expected successful page");
-      Require(client->load_error_code() == 0 && client->load_error_text().empty() &&
-              client->failed_url().empty(), "new navigation retained stale error");
+      // The distinct title, address notification, load completion and HTTP
+      // result can become observable in different owner-pump iterations.
+      // Require all former assertions together within the existing bounded
+      // wait, not a title-only early return followed by a one-shot sample.
+      recovery_previous_error = client->load_error_code();
+      recovery_attempted = true;
+      const std::string recovery_url = origin + "/recovered";
+      navigate("open " + recovery_url);
+      const bool recovered = PumpUntil(client, [&] {
+        const auto state = client->Status();
+        ++recovery_observations;
+        recovery_title_matches = !state.title_truncated && state.title.starts_with("PAGE:recovered:");
+        recovery_address_matches = !state.url_truncated && state.url == recovery_url;
+        recovery_load_complete = client->load_complete();
+        recovery_idle = !state.loading;
+        recovery_http_status = client->http_status_code();
+        recovery_error_code = client->load_error_code();
+        recovery_error_text_empty = client->load_error_text().empty();
+        recovery_failed_url_empty = client->failed_url().empty();
+        return recovery_title_matches && recovery_address_matches &&
+            recovery_load_complete && recovery_idle && recovery_http_status == 200 &&
+            recovery_error_code == 0 && recovery_error_text_empty && recovery_failed_url_empty;
+      });
+      Require(recovered, "recovery did not converge to the expected committed successful page (see navigation_recovery evidence)");
+      ++verified_transitions;
     } else if (scenario == "policies") {
       wait_page("READY:policies");
       Require(PumpUntil(client, [&] { return frames->SnapshotState().view_generation > 0; }), "policy page has no paint");
@@ -434,6 +459,19 @@ int Probe(int argc, char** argv, const CefMainArgs& main_args, CefRefPtr<CefApp>
       << ",\"completed_downloads\":" << status.completed_downloads
       << ",\"denied_certificates\":" << status.denied_certificates;
   write_resize_evidence(out);
+  if (scenario == "navigation") {
+    out << ",\"navigation_recovery\":{\"attempted\":" << (recovery_attempted ? "true" : "false")
+        << ",\"previous_error_code\":" << recovery_previous_error
+        << ",\"observations\":" << recovery_observations
+        << ",\"title_matches\":" << (recovery_title_matches ? "true" : "false")
+        << ",\"address_matches\":" << (recovery_address_matches ? "true" : "false")
+        << ",\"load_complete\":" << (recovery_load_complete ? "true" : "false")
+        << ",\"idle\":" << (recovery_idle ? "true" : "false")
+        << ",\"http_status\":" << recovery_http_status
+        << ",\"error_code\":" << recovery_error_code
+        << ",\"error_text_empty\":" << (recovery_error_text_empty ? "true" : "false")
+        << ",\"failed_url_empty\":" << (recovery_failed_url_empty ? "true" : "false") << "}";
+  }
   out << ",\"callbacks\":";
   WriteCallbackStatusJson(out, callbacks);
   out << ',';

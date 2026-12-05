@@ -206,6 +206,14 @@ def main() -> None:
                     supervisor = record["probe"]["private_supervisor"]
                     assert supervisor["worker_exit"] == 0 and supervisor["process_tree_reaped"] and supervisor["profile_removed"]
                     assert not supervisor["forced_descendants"] and not record["probe"]["profile_cleanup_deferred"]
+                if scenario == "navigation":
+                    nav = record["probe"]["navigation_recovery"]
+                    assert record["probe"]["verified_page_transitions"] == 8, "navigation transition count differs"
+                    assert nav["attempted"] and nav["observations"] > 0 and nav["previous_error_code"] != 0
+                    assert all(nav[key] for key in ("title_matches", "address_matches", "load_complete",
+                                                   "idle", "error_text_empty", "failed_url_empty"))
+                    assert nav["http_status"] == 200 and nav["error_code"] == 0
+                    assert http.snapshot()["http_requests"].get("/recovered", 0) == 1, "expected exactly one recovery request"
                 if scenario.startswith("lifecycle-"):
                     assert record["probe"]["probe_stage"] == "complete" and record["probe"]["phase_reached"]
                     assert record["probe"]["lifecycle_phase"] == scenario.removeprefix("lifecycle-")
