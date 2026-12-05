@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "app/build_info.h"
+#include "app/windows_glyph_atlas.h"
 #include "browser/cef_key_translator.h"
 #include "app/resource_paths.h"
 #include "browser/cef_pointer_translator.h"
@@ -73,6 +74,13 @@ struct Options {
   int max_frames = 0;
   bool differential_output = false;
   bool compare_emitter = false;
+  std::string render_profile = "reference";
+  std::string atlas_font = "Consolas";
+  bool atlas_font_explicit = false;
+  bool perceptual_quantizer = false;
+  int dither_strength = 0;
+  bool incremental_render = false;
+  bool verify_incremental = false;
   int full_repaint_ms = 0;
   double cell_aspect = 0.5;
   asciiomium::geometry::FitMode fit_mode =
@@ -92,6 +100,7 @@ struct Options {
       asciiomium::render::ColorMode::Rgb1024;
   asciiomium::render::SamplingFilter filter =
       asciiomium::render::SamplingFilter::BoxAverage;
+  asciiomium::render::GlyphMode glyph_mode = asciiomium::render::GlyphMode::HalfBlock;
   std::filesystem::path report;
   std::filesystem::path evidence_svg;
   std::filesystem::path vt_output;
@@ -127,6 +136,18 @@ struct LiveEvidence {
   int terminal_columns = 0;
   int terminal_rows = 0;
   std::uint64_t popup_composited_frames = 0;
+  std::string atlas_fingerprint;
+  int atlas_pixel_width = 0, atlas_pixel_height = 0;
+  std::size_t atlas_glyph_count = 0;
+  std::uint64_t incremental_sampled_cells = 0;
+  std::uint64_t incremental_reused_cells = 0;
+  std::uint64_t incremental_full_frames = 0;
+  std::uint64_t incremental_verified_frames = 0;
+  std::uint64_t incremental_inspected_tiles = 0;
+  std::uint64_t incremental_changed_tiles = 0;
+  std::uint64_t incremental_identical_source_frames = 0;
+  asciiomium::runtime::TimingSeries incremental_renderer_timing;
+  asciiomium::runtime::TimingSeries incremental_reference_timing;
   std::uint64_t loop_iterations = 0;
   std::uint64_t idle_iterations = 0;
   std::uint64_t input_decoded_events = 0;
@@ -220,6 +241,10 @@ bool ParseFilter(std::string_view text,
     *filter = asciiomium::render::SamplingFilter::BoxAverage;
     return true;
   }
+  if (text == "linear-box") {
+    *filter = asciiomium::render::SamplingFilter::LinearBox;
+    return true;
+  }
   if (text == "nearest") {
     *filter = asciiomium::render::SamplingFilter::Nearest;
     return true;
@@ -233,6 +258,8 @@ std::string_view FilterName(asciiomium::render::SamplingFilter filter) {
       return "nearest";
     case asciiomium::render::SamplingFilter::BoxAverage:
       return "box";
+    case asciiomium::render::SamplingFilter::LinearBox:
+      return "linear-box";
   }
   return "unknown";
 }
@@ -240,7 +267,7 @@ std::string_view FilterName(asciiomium::render::SamplingFilter filter) {
 void PrintUsage() {
   std::cout
       << "Usage: asciiomium_live [options]\n"
-      << "  --fixture NAME          index|flat-ui|colour-ramps|raster-imagery|motion-scroll|input-focus\n"
+      << "  --fixture NAME          index|flat-ui|colour-ramps|raster-imagery|motion-scroll|input-focus|creative-lab\n"
       << "  --url URL               explicit URL instead of a bundled fixture\n"
       << "  --profile DIR           persistent profile (default LOCALAPPDATA/ASCIIomium/Profiles/Default)\n"
       << "  --private               isolated disposable profile; cannot combine with --profile\n"
@@ -249,7 +276,14 @@ void PrintUsage() {
       << "  --fps N                 terminal max FPS, 1..60 (default 20; useful 10/15/20/30)\n"
       << "  --cef-fps N             CEF windowless frame-rate cap, 1..60 (default 60)\n"
       << "  --colors MODE           true|16|256|512|1024 (default 1024)\n"
-      << "  --filter MODE           box|nearest (default box)\n"
+      << "  --render-profile NAME   text|photo|motion|art (place before explicit overrides)\n"
+      << "  --glyph MODE            halfblock|quadrant|braille|atlas (default halfblock)\n"
+      << "  --incremental           reuse unchanged composited-source cells (opt-in)\n"
+      << "  --verify-incremental    compare each incremental frame to full reference (adds work)\n"
+      << "  --atlas-font NAME       installed fixed-width font (default Consolas; atlas only)\n"
+      << "  --quantizer MODE        baseline|oklab (default baseline; 5-bit lookup)\n"
+      << "  --dither N              fixed ordered RGB offset, 0..32 (default 0)\n"
+      << "  --filter MODE           box|nearest|linear-box (default box)\n"
       << "  --fit MODE              contain|stretch (default contain)\n"
       << "  --cell-aspect RATIO     cell width/height, 0.05..4 (default 0.5)\n"
       << "  --geometry-debug        log viewport generations and mappings to stderr\n"
@@ -265,7 +299,7 @@ void PrintUsage() {
       << "  --no-terminal           serialize frames without acquiring a console (CI/benchmark)\n"
       << "  --columns N --rows N    logical target for --no-terminal (default 120x40)\n"
       << "  --report FILE.json      write live-run metrics\n"
-      << "  --evidence-svg FILE     write the final logical half-block frame as SVG\n"
+      << "  --evidence-svg FILE     write ideal logical glyph coverage as SVG\n"
       << "  --vt-output FILE        write the final full-frame VT payload verbatim\n"
       << "  --input-debug           log raw/decoded/CEF keyboard and pointer events\n"
       << "  --input-script TEXT     inject UTF-8 bytes through the parser (CI/test aid)\n"
@@ -274,6 +308,8 @@ void PrintUsage() {
       << "  --quiet                 suppress final one-line summary\n"
       << "\nCtrl+Alt+O opens commands; Enter submits, Escape cancels.\n"
       << "Commands: open URL | back | forward | reload | hard-reload | stop | status | repaint | quit\n"
+      << "          find TEXT | find-next | find-prev | find-clear | zoom-in | zoom-out | zoom-reset\n"
+      << "          copy | cut | paste | select-all | help\n"
       << "Ctrl+Alt+Q exits interactive browser mode. Ctrl+C is forwarded to CEF.\n";
 }
 
@@ -314,6 +350,21 @@ bool ParseArgs(int argc, char** argv, Options* options) {
       if (!take_path(&options->downloads) || options->downloads.empty()) return false;
     } else if (arg == "--private") {
       options->private_mode = true;
+    } else if (arg == "--render-profile") {
+      if (!take_string(&options->render_profile)) return false;
+      using asciiomium::render::GlyphMode;
+      using asciiomium::render::ColorMode;
+      if (options->render_profile == "text") {
+        options->glyph_mode = GlyphMode::Quadrant; options->color_mode = ColorMode::TrueColor; options->fps = 20;
+      } else if (options->render_profile == "photo") {
+        options->glyph_mode = GlyphMode::HalfBlock; options->color_mode = ColorMode::TrueColor; options->fps = 20;
+      } else if (options->render_profile == "motion") {
+        options->glyph_mode = GlyphMode::HalfBlock; options->color_mode = ColorMode::Rgb1024; options->fps = 30;
+      } else if (options->render_profile == "art") {
+        options->glyph_mode = GlyphMode::Braille; options->color_mode = ColorMode::Rgb1024; options->fps = 20;
+      } else return false;
+      options->filter = asciiomium::render::SamplingFilter::BoxAverage;
+      options->differential_output = true;
     } else if (arg == "--width") {
       if (!take_int(1, 8192, &options->width)) return false;
     } else if (arg == "--height") {
@@ -359,6 +410,25 @@ bool ParseArgs(int argc, char** argv, Options* options) {
         return false;
       }
       ++i;
+    } else if (arg == "--glyph") {
+      if (i + 1 >= argc || !asciiomium::render::TryParseGlyphMode(argv[i + 1], &options->glyph_mode)) return false;
+      ++i;
+    } else if (arg == "--atlas-font") {
+      if (!take_string(&options->atlas_font)) return false;
+      options->atlas_font_explicit = true;
+    } else if (arg == "--quantizer") {
+      if (i + 1 >= argc) return false;
+      const std::string_view mode(argv[++i]);
+      if (mode == "oklab") options->perceptual_quantizer = true;
+      else if (mode == "baseline") options->perceptual_quantizer = false;
+      else return false;
+    } else if (arg == "--dither") {
+      if (!take_int(0,32,&options->dither_strength)) return false;
+    } else if (arg == "--incremental") {
+      options->incremental_render = true;
+    } else if (arg == "--verify-incremental") {
+      options->incremental_render = true;
+      options->verify_incremental = true;
     } else if (arg == "--filter") {
       if (i + 1 >= argc || !ParseFilter(argv[i + 1], &options->filter)) {
         return false;
@@ -407,6 +477,7 @@ bool ParseArgs(int argc, char** argv, Options* options) {
     }
   }
 
+  if (options->atlas_font_explicit && options->glyph_mode != asciiomium::render::GlyphMode::Atlas) return false;
   if (options->benchmark_duration_ms > 0) {
     if (options->max_frames != 0 ||
         (options->duration_ms != 0 && options->duration_ms != options->benchmark_duration_ms)) {
@@ -444,6 +515,7 @@ std::string FixtureFileName(std::string_view fixture) {
   if (fixture == "raster-imagery") return "raster-imagery.html";
   if (fixture == "motion-scroll") return "motion-scroll.html";
   if (fixture == "input-focus") return "input-focus.html";
+  if (fixture == "creative-lab") return "creative-lab.html";
   return {};
 }
 
@@ -546,7 +618,9 @@ void WriteBinaryFile(const std::filesystem::path& path, std::string_view bytes) 
 }
 
 void WriteTerminalFrameSvg(const std::filesystem::path& path,
-                           const asciiomium::render::TerminalFrame& frame) {
+                           const asciiomium::render::TerminalFrame& frame,
+                           asciiomium::render::GlyphMode mode,
+                           const asciiomium::render::GlyphAtlas* atlas) {
   if (frame.columns() <= 0 || frame.rows() <= 0) {
     throw std::invalid_argument("cannot write SVG for empty terminal frame");
   }
@@ -565,9 +639,9 @@ void WriteTerminalFrameSvg(const std::filesystem::path& path,
       << height << "\" shape-rendering=\"crispEdges\">\n";
   out << "<rect width=\"100%\" height=\"100%\" fill=\"black\"/>\n";
 
-  auto rect = [&](int x, int y, const asciiomium::render::Rgb8& rgb) {
+  auto rect = [&](int x, int y, int w, int h, const asciiomium::render::Rgb8& rgb) {
     out << "<rect x=\"" << x << "\" y=\"" << y
-        << "\" width=\"4\" height=\"4\" fill=\"rgb("
+        << "\" width=\"" << w << "\" height=\"" << h << "\" fill=\"rgb("
         << static_cast<unsigned>(rgb.r) << ','
         << static_cast<unsigned>(rgb.g) << ','
         << static_cast<unsigned>(rgb.b) << ")\"/>\n";
@@ -578,8 +652,36 @@ void WriteTerminalFrameSvg(const std::filesystem::path& path,
       const auto& cell = frame.at(column, row);
       const int x = column * kCellWidth;
       const int y = row * kCellHeight;
-      rect(x, y, cell.foreground.rgb);
-      rect(x, y + kCellHeight / 2, cell.background.rgb);
+      using asciiomium::render::GlyphMode;
+      const int mask = asciiomium::render::DecodeSpatialGlyph(cell.glyph, mode);
+      const auto* coverage = mode == GlyphMode::Atlas && atlas ? atlas->Find(cell.glyph) : nullptr;
+      if (coverage) {
+        for (int sy=0;sy<asciiomium::render::kAtlasRows;++sy)
+          for (int sx=0;sx<asciiomium::render::kAtlasColumns;++sx)
+            rect(x+sx,y+sy,1,1,asciiomium::render::BlendCoverage(cell.foreground.rgb,
+                cell.background.rgb,coverage->coverage[static_cast<std::size_t>(sy*4+sx)]));
+      } else if (mode == GlyphMode::HalfBlock && cell.glyph == asciiomium::render::kUpperHalfBlock) {
+        rect(x, y, 4, 4, cell.foreground.rgb);
+        rect(x, y + 4, 4, 4, cell.background.rgb);
+      } else if (mask >= 0) {
+        const int subrows = mode == GlyphMode::Braille ? 4 : 2;
+        const int h = kCellHeight / subrows;
+        for (int sy = 0; sy < subrows; ++sy) {
+          for (int sx = 0; sx < 2; ++sx) {
+            const bool fg = (mask & (1 << (sy * 2 + sx))) != 0;
+            rect(x + sx * 2, y + sy * h, 2, h,
+                 fg ? cell.foreground.rgb : cell.background.rgb);
+          }
+        }
+      } else {
+        // Command overlay uses safe ASCII; do not invent half-block colours.
+        rect(x, y, 4, 8, cell.background.rgb);
+        const auto rgb = cell.foreground.rgb;
+        out << "<text x=\"" << x << "\" y=\"" << y + 7
+            << "\" font-size=\"7\" font-family=\"monospace\" fill=\"rgb("
+            << unsigned(rgb.r) << ',' << unsigned(rgb.g) << ',' << unsigned(rgb.b)
+            << ")\">&#" << static_cast<unsigned>(cell.glyph) << ";</text>\n";
+      }
     }
   }
   out << "</svg>\n";
@@ -621,7 +723,10 @@ asciiomium::runtime::TelemetryReport MakeTelemetryReport(
       build.cef_runtime_matches_headers, build.fixture_manifest_sha256};
   auto& config = report.config;
   if (options.url.empty()) config.fixture_id = options.fixture;
+  config.glyph_encoder = asciiomium::render::GlyphModeName(options.glyph_mode);
   config.colors = asciiomium::render::ColorModeName(options.color_mode);
+  config.quantizer = options.perceptual_quantizer ? "oklab-lut5" : "baseline";
+  config.dither_strength = options.dither_strength;
   config.sampling = FilterName(options.filter);
   config.fit = asciiomium::geometry::FitModeName(options.fit_mode);
   config.emitter = options.differential_output ? "differential" : "full";
@@ -729,7 +834,16 @@ void WriteReport(const std::filesystem::path& path,
       << ",\"completed_downloads\":" << evidence.browser_status.completed_downloads
       << ",\"denied_protocols\":" << evidence.browser_status.denied_protocols
       << ",\"denied_certificates\":" << evidence.browser_status.denied_certificates
-      << ",\"denied_dialogs\":" << evidence.browser_status.denied_dialogs << "},\n"
+      << ",\"denied_dialogs\":" << evidence.browser_status.denied_dialogs
+      << ",\"find_active\":" << (evidence.browser_status.find_active ? "true" : "false")
+      << ",\"find_final\":" << (evidence.browser_status.find_final ? "true" : "false")
+      << ",\"find_count\":" << (evidence.browser_status.find_count < 0 ? "null" : std::to_string(evidence.browser_status.find_count))
+      << ",\"find_ordinal\":" << (evidence.browser_status.find_ordinal < 0 ? "null" : std::to_string(evidence.browser_status.find_ordinal))
+      << ",\"find_requests\":" << evidence.browser_status.find_requests
+      << ",\"find_notifications\":" << evidence.browser_status.find_notifications
+      << ",\"zoom_requests\":" << evidence.browser_status.zoom_requests
+      << ",\"zoom_level\":" << (evidence.browser_status.zoom_observed ? std::to_string(evidence.browser_status.zoom_level) : "null")
+      << ",\"editing_requests\":" << evidence.browser_status.editing_requests << "},\n"
       << "  \"exit_reason\":\"" << JsonEscape(evidence.exit_reason) << "\",\n"
       << "  \"sandbox\":\"disabled-temporary-direct-executable-bootstrap\",\n"
       << "  \"load\":{\"complete\":"
@@ -751,7 +865,8 @@ void WriteReport(const std::filesystem::path& path,
       << ",\"popup_visible\":"
       << (evidence.source_state.popup_visible ? "true" : "false")
       << ",\"observed_view_paints_per_second\":" << source_fps << "},\n"
-      << "  \"renderer\":{\"glyph_encoder\":\"halfblock-u2580\""
+      << "  \"renderer\":{\"glyph_encoder\":\""
+      << asciiomium::render::GlyphModeName(options.glyph_mode) << "\""
       << ",\"color_mode\":\""
       << asciiomium::render::ColorModeName(options.color_mode)
       << "\",\"sampling_filter\":\"" << FilterName(options.filter)
@@ -760,7 +875,26 @@ void WriteReport(const std::filesystem::path& path,
       << ",\"terminal_rows\":" << evidence.terminal_rows
       << ",\"fit_mode\":\""
       << asciiomium::geometry::FitModeName(options.fit_mode)
-      << "\",\"cell_aspect\":" << options.cell_aspect << "},\n"
+      << "\",\"cell_aspect\":" << options.cell_aspect
+      << ",\"render_profile\":\"" << options.render_profile << "\""
+      << ",\"quantizer\":\"" << (options.perceptual_quantizer ? "oklab-lut5" : "baseline") << "\""
+      << ",\"dither_strength\":" << options.dither_strength
+      << ",\"atlas_font\":" << (evidence.atlas_glyph_count ? "\"" + JsonEscape(options.atlas_font) + "\"" : "null")
+      << ",\"atlas_glyph_count\":" << evidence.atlas_glyph_count
+      << ",\"atlas_pixel_width\":" << evidence.atlas_pixel_width
+      << ",\"atlas_pixel_height\":" << evidence.atlas_pixel_height
+      << ",\"atlas_fingerprint\":\"" << evidence.atlas_fingerprint << "\""
+      << ",\"incremental\":" << (options.incremental_render ? "true" : "false")
+      << ",\"incremental_verify\":" << (options.verify_incremental ? "true" : "false")
+      << ",\"incremental_sampled_cells\":" << evidence.incremental_sampled_cells
+      << ",\"incremental_reused_cells\":" << evidence.incremental_reused_cells
+      << ",\"incremental_full_frames\":" << evidence.incremental_full_frames
+      << ",\"incremental_verified_frames\":" << evidence.incremental_verified_frames
+      << ",\"incremental_inspected_tiles\":" << evidence.incremental_inspected_tiles
+      << ",\"incremental_changed_tiles\":" << evidence.incremental_changed_tiles
+      << ",\"incremental_identical_source_frames\":" << evidence.incremental_identical_source_frames
+      << ",\"incremental_renderer_timing_ms\":" << TimingJson(evidence.incremental_renderer_timing)
+      << ",\"incremental_reference_timing_ms\":" << TimingJson(evidence.incremental_reference_timing) << "},\n"
       << "  \"geometry\":{\"generation\":" << evidence.geometry_generation
       << ",\"sample_columns\":" << evidence.sample_columns
       << ",\"sample_rows\":" << evidence.sample_rows
@@ -1048,6 +1182,12 @@ int BrowserProcessMain(const Options& options, const CefMainArgs& main_args,
                        CefRefPtr<CefApp> app) {
   // Resolve/validate all filesystem and URL options before CEF owns resources.
   const auto initial_url = ResolveUrl(options);
+  std::optional<asciiomium::WindowsGlyphAtlas> atlas;
+  if (options.glyph_mode == asciiomium::render::GlyphMode::Atlas)
+    atlas.emplace(asciiomium::CaptureWindowsGlyphAtlas(options.atlas_font));
+  asciiomium::render::ModeQuantizer quantizer(options.color_mode);
+  std::optional<asciiomium::render::OklabQuantizer> perceptual;
+  if (options.perceptual_quantizer) perceptual.emplace(options.color_mode);
   asciiomium::browser::ProfileSession profile(options.profile, options.private_mode,
                                                asciiomium::DevelopmentSourceDirectory());
   asciiomium::browser::BrowserRuntimeOptions runtime;
@@ -1075,6 +1215,13 @@ int BrowserProcessMain(const Options& options, const CefMainArgs& main_args,
   evidence.build_info = asciiomium::GetBuildInfo();
   evidence.url = initial_url;
   evidence.private_mode = profile.private_mode();
+  if (atlas) {
+    evidence.atlas_glyph_count = atlas->atlas.masks().size();
+    evidence.atlas_pixel_width = atlas->pixel_width;
+    evidence.atlas_pixel_height = atlas->pixel_height;
+    std::ostringstream hash; hash << std::hex << std::setw(16) << std::setfill('0') << atlas->atlas.fingerprint();
+    evidence.atlas_fingerprint = hash.str();
+  }
 
   auto frame_store = std::make_shared<asciiomium::browser::SourceFrameStore>();
   CefRefPtr<asciiomium::browser::OsrClient> client(
@@ -1134,12 +1281,14 @@ int BrowserProcessMain(const Options& options, const CefMainArgs& main_args,
   cef_session.BrowserCreationStarted(client);
 
   asciiomium::runtime::FrameScheduler scheduler(options.fps);
-  asciiomium::render::ModeQuantizer quantizer(options.color_mode);
   asciiomium::render::RenderConfig render_config;
+  asciiomium::render::IncrementalGlyphRenderer incremental;
   render_config.filter = options.filter;
   render_config.fit_mode = options.fit_mode;
   render_config.cell_aspect = options.cell_aspect;
-  render_config.quantizer = &quantizer;
+  render_config.quantizer = perceptual ? static_cast<const asciiomium::render::ColorQuantizer*>(&*perceptual) : &quantizer;
+  render_config.atlas = atlas ? &atlas->atlas : nullptr;
+  render_config.dither_strength = static_cast<unsigned>(options.dither_strength);
 
   asciiomium::geometry::ViewportState viewport_state;
   int target_columns = options.columns;
@@ -1484,8 +1633,38 @@ int BrowserProcessMain(const Options& options, const CefMainArgs& main_args,
           composed.bgra.data(), composed.width, composed.height,
           static_cast<std::size_t>(composed.width) * 4u,
           asciiomium::render::PixelFormat::BGRA8};
-      auto terminal_frame = asciiomium::render::RenderHalfBlock(
-          source_view, *viewport_snapshot.transform, render_config);
+      // Pair renderer timings on the exact same composed BGRA buffer. The
+      // full-reference verification pass is timed separately; it is never
+      // counted as part of the measured incremental renderer operation.
+      const auto renderer_started = options.telemetry_enabled && options.incremental_render
+          ? Clock::now() : Clock::time_point{};
+      auto terminal_frame = options.incremental_render
+          ? incremental.Render(source_view, *viewport_snapshot.transform, options.glyph_mode, render_config)
+          : asciiomium::render::RenderGlyphs(source_view, *viewport_snapshot.transform, options.glyph_mode, render_config);
+      if (options.incremental_render) {
+        const auto renderer_finished = options.telemetry_enabled ? Clock::now() : Clock::time_point{};
+        const auto stats = incremental.stats();
+        if (options.telemetry_enabled)
+          evidence.incremental_renderer_timing.AddMilliseconds(Milliseconds(renderer_started, renderer_finished));
+        if (options.verify_incremental) {
+          const auto reference_started = options.telemetry_enabled ? Clock::now() : Clock::time_point{};
+          const auto reference = asciiomium::render::RenderGlyphs(
+              source_view, *viewport_snapshot.transform, options.glyph_mode, render_config);
+          const auto reference_finished = options.telemetry_enabled ? Clock::now() : Clock::time_point{};
+          if (terminal_frame != reference)
+            throw std::runtime_error("incremental renderer differs from full reference");
+          if (options.telemetry_enabled)
+            evidence.incremental_reference_timing.AddMilliseconds(Milliseconds(reference_started, reference_finished));
+          ++evidence.incremental_verified_frames;
+        }
+        if (stats.inspected_tiles > 0 && stats.changed_tiles == 0 && stats.reused_cells == terminal_frame.size())
+          ++evidence.incremental_identical_source_frames;
+        evidence.incremental_sampled_cells += stats.sampled_cells;
+        evidence.incremental_reused_cells += stats.reused_cells;
+        evidence.incremental_full_frames += stats.full_render ? 1 : 0;
+        evidence.incremental_inspected_tiles += stats.inspected_tiles;
+        evidence.incremental_changed_tiles += stats.changed_tiles;
+      }
       if (options.terminal_output && (show_status || commands.active())) {
         // Transient, one-row overlay: no viewport reservation or altered mouse
         // coordinate transform. Pointer events are consumed during command entry.
@@ -1698,7 +1877,7 @@ int BrowserProcessMain(const Options& options, const CefMainArgs& main_args,
 
   try {
     if (!options.evidence_svg.empty() && have_terminal_frame) {
-      WriteTerminalFrameSvg(options.evidence_svg, last_terminal_frame);
+      WriteTerminalFrameSvg(options.evidence_svg, last_terminal_frame, options.glyph_mode, render_config.atlas);
     }
     if (!options.vt_output.empty() && have_terminal_frame) {
       // A final delta alone is not replayable. This evidence artifact always

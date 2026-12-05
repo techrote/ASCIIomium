@@ -1,6 +1,7 @@
 #include "render/color_quantizer.h"
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 
@@ -183,6 +184,57 @@ TerminalColor ModeQuantizer::Quantize(Rgb8 color) const noexcept {
       return TerminalColor::Rgb(QuantizeRgbCube(color, 8, 16, 8));
   }
   return TerminalColor::Rgb(color);
+}
+
+namespace {
+struct Lab { double l,a,b; };
+Lab ToLab(Rgb8 rgb) {
+  const auto linear=[](unsigned c) {
+    const double s=c/255.0;
+    return s<=0.04045 ? s/12.92 : std::pow((s+0.055)/1.055,2.4);
+  };
+  const double r=linear(rgb.r),g=linear(rgb.g),b=linear(rgb.b);
+  const double l=std::cbrt(0.4122214708*r+0.5363325363*g+0.0514459929*b);
+  const double m=std::cbrt(0.2119034982*r+0.6806995451*g+0.1073969566*b);
+  const double s=std::cbrt(0.0883024619*r+0.2817188376*g+0.6299787005*b);
+  return {0.2104542553*l+0.7936177850*m-0.0040720468*s,
+          1.9779984951*l-2.4285922050*m+0.4505937099*s,
+          0.0259040371*l+0.7827717662*m-0.8086757660*s};
+}
+unsigned Bucket(unsigned v) noexcept { return (v*31u+127u)/255u; }
+std::uint8_t Level(unsigned i,unsigned n) noexcept {
+  return static_cast<std::uint8_t>((i*255u+(n-1u)/2u)/(n-1u));
+}
+}
+OklabQuantizer::OklabQuantizer(ColorMode mode):mode_(mode) {
+  if(mode==ColorMode::TrueColor) return;
+  if(mode==ColorMode::Indexed16 || mode==ColorMode::Indexed256) {
+    const unsigned n=mode==ColorMode::Indexed16?16:256;
+    for(unsigned i=0;i<n;++i) palette_.push_back(TerminalColor::Indexed(
+        static_cast<std::uint8_t>(i),XtermPaletteColor(static_cast<std::uint8_t>(i))));
+  } else {
+    const unsigned glevels=mode==ColorMode::Rgb1024?16:8;
+    for(unsigned r=0;r<8;++r) for(unsigned g=0;g<glevels;++g) for(unsigned b=0;b<8;++b)
+      palette_.push_back(TerminalColor::Rgb({Level(r,8),Level(g,glevels),Level(b,8)}));
+  }
+  std::vector<Lab> lab; lab.reserve(palette_.size());
+  for(const auto& c:palette_) lab.push_back(ToLab(c.rgb));
+  lookup_.resize(32u*32u*32u);
+  for(unsigned r=0;r<32;++r) for(unsigned g=0;g<32;++g) for(unsigned b=0;b<32;++b) {
+    const auto v=ToLab({Level(r,32),Level(g,32),Level(b,32)});
+    double best=std::numeric_limits<double>::infinity();
+    std::size_t index=0;
+    for(std::size_t i=0;i<lab.size();++i) {
+      const double dl=v.l-lab[i].l,da=v.a-lab[i].a,db=v.b-lab[i].b;
+      const double score=dl*dl+da*da+db*db;
+      if(score<best) {best=score;index=i;}
+    }
+    lookup_[(r*32u+g)*32u+b]=static_cast<std::uint16_t>(index);
+  }
+}
+TerminalColor OklabQuantizer::Quantize(Rgb8 c) const noexcept {
+  if(mode_==ColorMode::TrueColor) return TerminalColor::Rgb(c);
+  return palette_[lookup_[(Bucket(c.r)*32u+Bucket(c.g))*32u+Bucket(c.b)]];
 }
 
 }  // namespace asciiomium::render

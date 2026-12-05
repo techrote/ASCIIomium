@@ -115,6 +115,7 @@ std::string SerializeTelemetry(const TelemetryReport& r) {
       << ",\"source_width\":" << c.source_width << ",\"source_height\":" << c.source_height
       << ",\"terminal_columns\":" << c.columns << ",\"terminal_rows\":" << c.rows
       << ",\"glyph_encoder\":" << Quote(c.glyph_encoder) << ",\"color_mode\":" << Quote(c.colors)
+      << ",\"quantizer\":" << Quote(c.quantizer) << ",\"dither_strength\":" << c.dither_strength
       << ",\"sampling_filter\":" << Quote(c.sampling) << ",\"fit_mode\":" << Quote(c.fit)
       << ",\"cell_aspect\":"; Number(out, c.cell_aspect);
   out << ",\"emitter\":" << Quote(c.emitter) << ",\"frame_cap_fps\":" << c.frame_cap

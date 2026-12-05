@@ -37,6 +37,8 @@ struct TelemetryConfig {
   std::string fixture_bundle_version = "web-fixtures-v1";
   std::string glyph_encoder = "halfblock-u2580";
   std::string colors;
+  std::string quantizer = "baseline";
+  int dither_strength = 0;
   std::string sampling;
   std::string fit;
   std::string emitter;

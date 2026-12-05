@@ -104,6 +104,88 @@ For deterministic CI/benchmark runs, `--no-terminal` executes the same CEF → p
 
 See [`docs/LIVE_PIPELINE.md`](docs/LIVE_PIPELINE.md) for scheduling, popup composition, diagnostics and shutdown contracts.
 
+### Experimental spatial glyph modes
+
+The default `--glyph halfblock` delegates to the unchanged deterministic
+half-block renderer. Opt into `--glyph quadrant` (2×2) or `--glyph braille`
+(2×4) for pixel-derived binary masks and two colours per terminal cell.
+Both share the browser/input viewport, sampling, colour quantiser, popup
+composition, and full/differential emitters. No DOM or browser policy changes.
+
+Suggested local-fixture comparisons (not validated performance presets):
+
+```powershell
+.\browse.cmd --private --fixture flat-ui --glyph quadrant --colors true --emitter differential
+.\browse.cmd --private --fixture motion-scroll --glyph braille --colors 1024 --emitter differential
+.\browse.cmd --private --fixture raster-imagery --glyph halfblock --colors true
+```
+
+Spatial masks minimize a contrast-weighted encoded-RGB two-centroid error
+before colour quantisation, with deterministic ties and a preference for a
+smaller foreground mask. This is not calibrated perceptual colour or
+font-atlas fitting. Braille has font-dependent dot coverage; SVG evidence
+is an idealized logical reconstruction, not a physical terminal capture.
+Reports identify the actual encoder. Real terminal readability, throughput
+and font coverage require qualification on the target Windows Terminal.
+
+### Measured font atlas and optional colour experiments
+
+`--glyph atlas --atlas-font Consolas` measures installed fixed-width ASCII
+glyph coverage using a read-only GDI memory surface and fits actual 4×8
+coverage masks to source pixels. Missing or proportional fonts fail rather
+than silently substitute. Select a matching font in your existing terminal
+profile if desired; the program does not change machine/terminal settings.
+The derived coverage is a GDI grayscale approximation, not a capture of
+Windows Terminal's renderer or a redistributed font file. Reports identify
+font, dimensions, coverage fingerprint and glyph count.
+
+`--filter linear-box` averages in linear-light sRGB, while `--quantizer oklab`
+uses an approximate 5-bit/channel nearest-Oklab lookup into the existing
+palette. `--dither 0..32` applies a fixed Bayer encoded-RGB offset to
+quantized content samples; it does not add temporal randomness.
+Baseline box/colour/half-block behaviour remains unchanged unless opted in.
+Atlas matching is experimental and may be slower; qualify actual
+readability and appearance before treating it as a default.
+
+### Browser commands and session rendering profiles
+
+Open the command row with Ctrl+Alt+O. Besides existing navigation commands,
+`find TEXT`, `find-next`, `find-prev`, `find-clear` use Chromium's
+native find-in-page support; `zoom-in`, `zoom-out`, `zoom-reset` use its
+native zoom APIs. `copy`, `cut`, `paste`, `select-all` are explicit
+focused-frame editing requests, not direct OS clipboard access. Type
+`help` for a concise command reminder. No search or clipboard content is
+written to reports. Physical selection, clipboard and IME validation remains
+an owner-terminal gate.
+
+Optional startup profiles (place before explicit overrides; later flags win):
+
+| Profile | Glyph | Colour | Requested cap |
+| --- | --- | --- | --- |
+| text | quadrant | true | 20 |
+| photo | half-block | true | 20 |
+| motion | half-block | 1024 | 30 |
+| art | Braille | 1024 | 20 |
+
+Profiles use box filtering and differential output, and do not automatically
+enable incremental conversion. These are exploratory presets, not measured
+optimal configurations. The default reference remains unchanged.
+
+### Exact incremental glyph rendering (opt-in)
+
+`--incremental` compares successive composed source snapshots in 32x32
+pixel tiles and recomputes only conservatively affected terminal cells.
+The original full renderer remains the reference and default. Add
+`--verify-incremental` for a per-frame full-reference equality check
+(includes extra conversion work). The cache excludes command overlays,
+invalidates on geometry/encoder/filter/colour changes, and falls back to
+complete conversion when dense damage or storage limits apply. Because
+comparison uses the actual newest composed image, it does not assume
+CEF's most recent dirty rectangle includes intermediate coalesced paints.
+Reports include sampled/reused cell and verification counts.
+Performance improvements must be measured; this does not avoid full
+source copying or popup composition.
+
 ### Differential output (opt-in)
 
 `--emitter differential` emits changed terminal-cell runs using cursor/SGR/glyph

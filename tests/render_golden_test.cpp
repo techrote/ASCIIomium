@@ -1,3 +1,5 @@
+#include <array>
+#include <bit>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
@@ -255,6 +257,249 @@ void TestHardBoundsAndDeterminism() {
   Expect(threw, "out-of-bounds at() must throw");
 }
 
+void TestSpatialGlyphModes() {
+  using namespace asciiomium::render;
+  using asciiomium::geometry::ViewportConfig;
+  using asciiomium::geometry::ViewportTransform;
+  GlyphMode parsed = GlyphMode::HalfBlock;
+  Expect(TryParseGlyphMode("quadrant", &parsed) && parsed == GlyphMode::Quadrant,
+         "quadrant parser");
+  Expect(!TryParseGlyphMode("bad", &parsed) && parsed == GlyphMode::Quadrant,
+         "invalid parser preserves value");
+  Expect(!TryParseGlyphMode("braille", nullptr), "null parser target");
+  const Rgb8 a{11, 23, 41}, b{247, 212, 171};
+  // Independent row-major Unicode mapping oracle, including every mask.
+  constexpr char32_t quadrant[16] = {
+      U' ', 0x2598, 0x259d, 0x2580, 0x2596, 0x258c, 0x259e, 0x259b,
+      0x2597, 0x259a, 0x2590, 0x259c, 0x2584, 0x2599, 0x259f, 0x2588};
+  constexpr unsigned braille[8] = {1, 8, 2, 16, 4, 32, 64, 128};
+  for (const auto mode : {GlyphMode::Quadrant, GlyphMode::Braille}) {
+    const int rows = mode == GlyphMode::Quadrant ? 2 : 4;
+    const unsigned full = (1u << (rows * 2)) - 1;
+    const auto transform = ViewportTransform::Create({1, 1, 0, 2, rows, 0.5, FitMode::Stretch});
+    for (unsigned mask = 0; mask <= full; ++mask) {
+      std::vector<std::uint8_t> bytes;
+      for (int i = 0; i < rows * 2; ++i) {
+        const auto p = (mask & (1u << i)) ? a : b;
+        bytes.insert(bytes.end(), {p.r, p.g, p.b, 255});
+      }
+      const ImageBuffer image(2, rows, std::move(bytes));
+      RenderConfig config;
+      config.filter = SamplingFilter::BoxAverage;
+      const auto result = RenderGlyphs(image.view(), transform, mode, config);
+      Expect(result == RenderGlyphs(image.view(), transform, mode, config), "spatial determinism");
+      const auto& cell = result.at(0, 0);
+      unsigned actual = 0;
+      if (cell.glyph != U' ') {
+        if (mode == GlyphMode::Quadrant) {
+          bool found = false;
+          for (unsigned k = 0; k < 16; ++k) {
+            if (cell.glyph == quadrant[k]) { actual = k; found = true; break; }
+          }
+          Expect(found, "known quadrant");
+        } else {
+          Expect(cell.glyph >= 0x2800 && cell.glyph <= 0x28ff, "known Braille");
+          const unsigned dots = static_cast<unsigned>(cell.glyph - 0x2800);
+          for (unsigned i = 0; i < 8; ++i)
+            if (dots & braille[i]) actual |= 1u << i;
+        }
+      }
+      Expect(DecodeSpatialGlyph(cell.glyph, mode) == static_cast<int>(actual), "SVG mask decoder");
+      for (int i = 0; i < rows * 2; ++i) {
+        ExpectColor((actual & (1u << i)) ? cell.foreground : cell.background,
+                    (mask & (1u << i)) ? a : b, "two-colour reconstruction");
+      }
+      Expect(RenderGlyphs(image.view(), transform, GlyphMode::HalfBlock, config) ==
+             RenderHalfBlock(image.view(), transform, config), "halfblock exact delegation");
+    }
+  }
+
+  const auto solid = MakeImage(1, 1, {{200, 100, 50, 0}});
+  RenderConfig config;
+  config.alpha_background = {11, 22, 33};
+  const auto reserved = ViewportTransform::Create({2, 3, 1, 1, 1, 0.5, FitMode::Contain});
+  const auto result = RenderGlyphs(solid.view(), reserved, GlyphMode::Braille, config);
+  for (const auto& cell : result.cells()) {
+    Expect(cell.glyph == U' ', "transparent/reserved blank");
+    ExpectColor(cell.background, config.alpha_background, "transparent/reserved colour");
+  }
+
+  const std::vector<std::uint8_t> bgra{
+      0,0,255,255, 255,0,0,255, 255,0,0,255, 0,0,255,255};
+  const ImageView view{bgra.data(), 2, 2, 8, PixelFormat::BGRA8};
+  const auto transform = ViewportTransform::Create({1, 1, 0, 2, 2, 0.5, FitMode::Stretch});
+  ModeQuantizer indexed(ColorMode::Indexed16);
+  config.quantizer = &indexed;
+  config.filter = SamplingFilter::Nearest;
+  const auto cell = RenderGlyphs(view, transform, GlyphMode::Quadrant, config).at(0,0);
+  Expect(cell.foreground.is_indexed() && cell.background.is_indexed(), "indexed metadata");
+  const unsigned mask = static_cast<unsigned>(DecodeSpatialGlyph(cell.glyph, GlyphMode::Quadrant));
+  ExpectColor((mask & 1) ? cell.foreground : cell.background, {255,0,0}, "BGRA red");
+  ExpectColor((mask & 2) ? cell.foreground : cell.background, {0,0,255}, "BGRA blue");
+  bool threw = false;
+  try { (void)RenderGlyphs(solid.view(), transform, GlyphMode::Quadrant); }
+  catch (const std::invalid_argument&) { threw = true; }
+  Expect(threw, "mismatched geometry rejected");
+}
+
+void TestIncrementalGlyphs() {
+  using namespace asciiomium::render;
+  using asciiomium::geometry::ViewportTransform;
+  constexpr int w = 131, h = 73;
+  constexpr std::size_t stride = w * 4u + 13u;
+  std::vector<std::uint8_t> pixels(stride * h);
+  std::uint32_t rng = 0x12345678u;
+  auto random = [&] { rng = rng * 1664525u + 1013904223u; return rng >> 24; };
+  for (auto& p : pixels) p = static_cast<std::uint8_t>(random());
+  const ImageView image{pixels.data(), w, h, stride, PixelFormat::BGRA8};
+  const auto contain = ViewportTransform::Create({39, 19, 1, w, h, 0.63, FitMode::Contain});
+  const auto stretch = ViewportTransform::Create({33, 21, 0, w, h, 0.5, FitMode::Stretch});
+  ModeQuantizer color(ColorMode::Rgb1024), indexed(ColorMode::Indexed256);
+  for (const auto mode : {GlyphMode::HalfBlock, GlyphMode::Quadrant, GlyphMode::Braille}) {
+    for (const auto filter : {SamplingFilter::Nearest, SamplingFilter::BoxAverage}) {
+      IncrementalGlyphRenderer cache;
+      RenderConfig config;
+      config.filter = filter;
+      config.quantizer = &color;
+      const auto compare = [&](const ViewportTransform& transform, GlyphMode glyph) {
+        auto out = cache.Render(image, transform, glyph, config);
+        Expect(out == RenderGlyphs(image, transform, glyph, config), "incremental exact reference");
+        Expect(cache.stats().sampled_cells + cache.stats().reused_cells == out.size(),
+               "incremental cell accounting");
+      };
+      compare(contain, mode);
+      Expect(cache.stats().full_render, "initial full render");
+      compare(contain, mode);
+      Expect(cache.stats().sampled_cells == 0 && cache.stats().reused_cells == 39u * 19u,
+             "identical source reuse");
+      for (int step = 0; step < 24; ++step) {
+        const int x = (step * 31 + 31) % w, y = (step * 17 + 31) % h;
+        pixels[static_cast<std::size_t>(y) * stride + static_cast<std::size_t>(x) * 4u + step % 4] ^= 255;
+        // Change a distant pixel before the next render (coalesced source updates).
+        if (step % 3 == 0) pixels[static_cast<std::size_t>(h-1-y) * stride + (w-1-x)*4u] ^= 127;
+        compare(contain, mode);
+      }
+      compare(stretch, mode);
+      Expect(cache.stats().full_render, "geometry invalidates cache");
+      config.quantizer = &indexed;
+      compare(stretch, mode);
+      Expect(cache.stats().full_render, "colour mode invalidates cache");
+      config.alpha_background = {1, 2, 3};
+      compare(stretch, mode);
+      Expect(cache.stats().full_render, "background invalidates cache");
+      compare(stretch, GlyphMode::HalfBlock);
+      cache.Reset();
+      compare(stretch, mode);
+      Expect(cache.stats().full_render, "reset invalidates cache");
+      // A dense change must use the full reference fallback.
+      for (auto& p : pixels) p ^= 255;
+      compare(stretch, mode);
+      Expect(cache.stats().full_render, "dense source fallback");
+      FixedQuantizer custom;
+      config.quantizer = &custom;
+      compare(stretch, mode);
+      compare(stretch, mode);
+      Expect(cache.stats().full_render, "unknown quantiser cannot reuse stale cells");
+    }
+  }
+}
+void TestExactMaskOptimization() {
+  using namespace asciiomium::render;
+  using asciiomium::geometry::ViewportTransform;
+  std::uint32_t seed=12345;
+  const auto random=[&]{ seed=seed*1664525u+1013904223u; return static_cast<std::uint8_t>(seed>>24); };
+  for(const auto mode:{GlyphMode::Quadrant,GlyphMode::Braille}) {
+    const int height=mode==GlyphMode::Quadrant?2:4;
+    const unsigned n=static_cast<unsigned>(height*2),full=(1u<<n)-1u;
+    const auto transform=ViewportTransform::Create({1,1,0,2,height,0.5,FitMode::Stretch});
+    for(int iteration=0;iteration<256;++iteration) {
+      std::array<Rgb8,8> pixels{};
+      std::vector<std::uint8_t> bytes;
+      for(unsigned i=0;i<n;++i) {
+        pixels[i]={random(),random(),random()};
+        bytes.insert(bytes.end(),{pixels[i].r,pixels[i].g,pixels[i].b,255});
+      }
+      const auto mean=[&](unsigned mask) {
+        unsigned r=0,g=0,b=0,count=0;
+        for(unsigned i=0;i<n;++i) if(mask&(1u<<i)) {r+=pixels[i].r;g+=pixels[i].g;b+=pixels[i].b;++count;}
+        return Rgb8{static_cast<std::uint8_t>((r+count/2)/count),
+                    static_cast<std::uint8_t>((g+count/2)/count),
+                    static_cast<std::uint8_t>((b+count/2)/count)};
+      };
+      const auto error=[&](unsigned mask,Rgb8 f,Rgb8 b) {
+        unsigned cost=0;
+        for(unsigned i=0;i<n;++i) {
+          const auto q=mask&(1u<<i)?f:b;
+          const int r=int(pixels[i].r)-q.r,g=int(pixels[i].g)-q.g,bl=int(pixels[i].b)-q.b;
+          cost+=static_cast<unsigned>(2*r*r+4*g*g+bl*bl);
+        }
+        return cost;
+      };
+      unsigned best=0; Rgb8 bg=mean(full),fg=bg; unsigned best_cost=error(0,fg,bg);
+      for(unsigned mask=1;mask<=(full>>1);++mask) {
+        const auto f=mean(mask),b=mean(full^mask);
+        const unsigned e=error(mask,f,b);
+        if(e<best_cost) {best_cost=e;best=mask;fg=f;bg=b;if(!e)break;}
+      }
+      if(std::popcount(best)>int(n/2)) {best^=full;std::swap(fg,bg);}
+      ImageBuffer image(2,height,std::move(bytes));
+      const auto cell=RenderGlyphs(image.view(),transform,mode).at(0,0);
+      Expect(DecodeSpatialGlyph(cell.glyph,mode)==int(best) ||
+             (fg==bg && cell.glyph==U' '),"mask optimization exact original enumeration");
+      ExpectColor(cell.foreground,fg,"exact optimized fg");
+      ExpectColor(cell.background,bg,"exact optimized bg");
+    }
+  }
+}
+void TestVisualExperiments() {
+  using namespace asciiomium::render;
+  using asciiomium::geometry::ViewportTransform;
+  const auto image=MakeImage(2,2,{{0,0,0,255},{255,255,255,255},
+                                  {0,0,0,255},{255,255,255,255}});
+  RenderConfig config; config.filter=SamplingFilter::LinearBox;
+  const auto t=ViewportTransform::Create({1,1,0,2,2,0.5,FitMode::Stretch});
+  const auto linear=RenderGlyphs(image.view(),t,GlyphMode::HalfBlock,config);
+  ExpectColor(linear.at(0,0).foreground,{188,188,188},"linear-light mean");
+  const auto baseline=RenderHalfBlock(image.view(),t);
+  ExpectColor(baseline.at(0,0).foreground,{128,128,128},"encoded mean unchanged");
+  OklabQuantizer lab(ColorMode::Indexed16);
+  Expect(lab.Quantize({0,0,0}).index==0 && lab.Quantize({255,255,255}).index==15,"Oklab endpoints");
+  Expect(lab.Quantize({40,125,220}).is_indexed(),"Oklab indexed metadata");
+  config.quantizer=&lab; config.dither_strength=12;
+  Expect(RenderGlyphs(image.view(),t,GlyphMode::Quadrant,config)==
+         RenderGlyphs(image.view(),t,GlyphMode::Quadrant,config),"fixed dither determinism");
+  GlyphMask blank, slash; slash.glyph=U'/';
+  for(int y=0;y<kAtlasRows;++y) slash.coverage[static_cast<std::size_t>(y*kAtlasColumns+3-y/2)]=255;
+  GlyphAtlas atlas({blank,slash});
+  ModeQuantizer truecolor(ColorMode::TrueColor);
+  std::array<Rgb8,kAtlasSamples> samples{};
+  std::vector<std::uint8_t> data;
+  const Rgb8 fg{240,70,30},bg{18,50,110};
+  for(int i=0;i<kAtlasSamples;++i) {
+    samples[i]=BlendCoverage(fg,bg,slash.coverage[i]);
+    auto p=samples[i]; data.insert(data.end(),{p.r,p.g,p.b,255});
+  }
+  const auto fit=atlas.Fit(samples,truecolor);
+  Expect(fit.glyph==U'/',"measured mask fit");
+  ExpectColor(fit.foreground,fg,"atlas exact fg"); ExpectColor(fit.background,bg,"atlas exact bg");
+  const ImageBuffer atlasImage(kAtlasColumns,kAtlasRows,std::move(data));
+  const auto atransform=ViewportTransform::Create({1,1,0,kAtlasColumns,kAtlasRows,0.5,FitMode::Stretch});
+  config={};config.atlas=&atlas;
+  const auto actual=RenderGlyphs(atlasImage.view(),atransform,GlyphMode::Atlas,config);
+  Expect(actual.at(0,0)==fit,"atlas geometry match");
+  IncrementalGlyphRenderer cache;
+  Expect(cache.Render(atlasImage.view(),atransform,GlyphMode::Atlas,config)==actual,"atlas cache first");
+  Expect(cache.Render(atlasImage.view(),atransform,GlyphMode::Atlas,config)==actual &&
+         cache.stats().reused_cells==1,"atlas cache reuse");
+  slash.coverage[0]=255;
+  GlyphAtlas other({blank,slash});config.atlas=&other;
+  Expect(cache.Render(atlasImage.view(),atransform,GlyphMode::Atlas,config)==
+         RenderGlyphs(atlasImage.view(),atransform,GlyphMode::Atlas,config) &&
+         cache.stats().full_render,"atlas mask identity invalidates cache");
+  bool rejected=false; try { GlyphAtlas invalid({blank,blank}); } catch(const std::invalid_argument&) {rejected=true;}
+  Expect(rejected,"duplicate atlas rejected");
+}
+
 }  // namespace
 
 int main() {
@@ -269,6 +514,10 @@ int main() {
     TestQuantizerInterface();
     TestIndexedModeDoesNotChangeGlyphGeometry();
     TestHardBoundsAndDeterminism();
+    TestSpatialGlyphModes();
+    TestIncrementalGlyphs();
+    TestExactMaskOptimization();
+    TestVisualExperiments();
   } catch (const std::exception& error) {
     std::cerr << "render golden test failed: " << error.what() << '\n';
     return 1;

@@ -82,21 +82,75 @@ bool PumpUntil(CefRefPtr<OsrClient> client, const std::function<bool()>& conditi
   return false;
 }
 
-void Click(CefRefPtr<OsrClient> client) {
-  CefPointerDispatch event;
-  event.kind = CefPointerDispatchKind::Move;
-  event.event.x = 40;
-  event.event.y = 30;
-  Require(client->SendPointerEvent(event), "pointer move failed");
-  event.kind = CefPointerDispatchKind::Click;
-  event.button = asciiomium::input::PointerButton::Left;
-  event.click_count = 1;
-  event.mouse_up = false;
-  Require(client->SendPointerEvent(event), "pointer down failed");
-  // Separate the gesture edges across real browser pump iterations.
-  PumpUntil(client, [] { return false; }, 60);
-  event.mouse_up = true;
-  Require(client->SendPointerEvent(event), "pointer up failed");
+// Probe-only, bounded readiness handshake. Both loopback targets occupy the
+// same known rectangle. Retry only non-activating pointer moves until the
+// renderer acknowledges hit-test readiness. Send exactly one press/release
+// pair and preserve partial observations even when qualification fails.
+struct TrustedGesture {
+  bool hover = false, press = false, click = false;
+};
+
+void ClickTrusted(CefRefPtr<OsrClient> client, std::string_view fixture,
+                  TrustedGesture& observed,
+                  const std::function<bool(std::string_view)>& clicked) {
+  const std::string hover_title = "HOVER:" + std::string(fixture);
+  const std::string press_title = "PRESS:" + std::string(fixture);
+  CefPointerDispatch gesture{};
+  gesture.kind = CefPointerDispatchKind::Move;
+  auto next_move = Clock::now();
+  bool alternate = false;
+  observed.hover = PumpUntil(client, [&] {
+    if (client->MainTitle() == hover_title) return true;
+    if (Clock::now() >= next_move) {
+      gesture.event.x = alternate ? 40 : 42;
+      gesture.event.y = 30;
+      alternate = !alternate;
+      Require(client->SendPointerEvent(gesture), "trusted pointer move rejected");
+      next_move = Clock::now() + std::chrono::milliseconds(100);
+    }
+    return false;
+  });
+  Require(observed.hover, std::string(fixture) + " did not acknowledge trusted pointer move");
+  gesture.kind = CefPointerDispatchKind::Click;
+  gesture.button = asciiomium::input::PointerButton::Left;
+  gesture.click_count = 1;
+  gesture.mouse_up = false;
+  gesture.event.modifiers = EVENTFLAG_LEFT_MOUSE_BUTTON;
+  Require(client->SendPointerEvent(gesture), "trusted pointer press rejected");
+  observed.press = PumpUntil(client, [&] {
+    return client->MainTitle() == press_title;
+  });
+  // Always release the single press, including the missing-ack case.
+  gesture.mouse_up = true;
+  gesture.event.modifiers = 0;
+  Require(client->SendPointerEvent(gesture), "trusted pointer release rejected");
+  Require(observed.press, std::string(fixture) + " did not acknowledge trusted pointer press");
+  observed.click = PumpUntil(client, [&] { return clicked(client->MainTitle()); });
+  Require(observed.click, std::string(fixture) + " did not acknowledge trusted click");
+}
+
+// Parse only the test fixture's bounded vocabulary. A page title is never
+// copied into an evidence report, even when a permission request fails.
+constexpr std::array<std::string_view, 4> kPolicyKeys{
+    "popup=", "notification=", "geolocation=", "media="};
+bool ReadPolicyResults(std::string_view title, std::array<std::string, 4>& results) {
+  constexpr std::string_view prefix = "CLICK:policies:";
+  if (!title.starts_with(prefix)) return false;
+  title.remove_prefix(prefix.size());
+  std::array<std::string, 4> next;
+  for (std::size_t i = 0; i < kPolicyKeys.size(); ++i) {
+    if (!title.starts_with(kPolicyKeys[i])) return false;
+    title.remove_prefix(kPolicyKeys[i].size());
+    const auto delimiter = title.find(';');
+    if ((i + 1 == kPolicyKeys.size()) != (delimiter == std::string_view::npos)) return false;
+    const auto value = title.substr(0, delimiter);
+    if (value != "pending" && value != "denied" && value != "not-denied" &&
+        value != "error" && value != "timeout") return false;
+    next[i] = value;
+    if (delimiter != std::string_view::npos) title.remove_prefix(delimiter + 1);
+  }
+  results = std::move(next);
+  return true;
 }
 
 int Probe(int argc, char** argv, const CefMainArgs& main_args, CefRefPtr<CefApp> app) {
@@ -121,9 +175,9 @@ int Probe(int argc, char** argv, const CefMainArgs& main_args, CefRefPtr<CefApp>
   Require(LoopbackOrigin(origin),
           "qualification probe is restricted to loopback fixtures");
   Require(!scenario.empty() && !report.empty(), "scenario and report required");
-  constexpr std::array<std::string_view, 14> scenarios{
+  constexpr std::array<std::string_view, 15> scenarios{
       "storage-write", "storage-read", "storage-empty", "navigation", "policies",
-      "download-deny", "download-allow", "tls", "hold", "lifecycle-ready",
+      "download-deny", "download-allow", "creative", "tls", "hold", "lifecycle-ready",
       "lifecycle-before-created", "lifecycle-navigation-requested", "lifecycle-held-load",
       "lifecycle-resize-requested"};
   Require(std::find(scenarios.begin(), scenarios.end(), std::string_view(scenario)) != scenarios.end(),
@@ -152,6 +206,7 @@ int Probe(int argc, char** argv, const CefMainArgs& main_args, CefRefPtr<CefApp>
   if (scenario.starts_with("storage-")) path = "/storage?mode=" + scenario.substr(8);
   else if (scenario.starts_with("download-")) path = "/download-page";
   else if (scenario == "policies") path = "/policies";
+  else if (scenario == "creative") path = "/creative-lab.html";
   else if (scenario == "lifecycle-held-load") path = "/lifecycle-held/" + run_id;
   else path = "/a";
   Require(CefBrowserHost::CreateBrowser(window, client, origin + path,
@@ -160,6 +215,17 @@ int Probe(int argc, char** argv, const CefMainArgs& main_args, CefRefPtr<CefApp>
   bool passed = false;
   std::string failure;
   int verified_transitions = 0;
+  // Probe-only evidence. Store bounded scalar observations, not URLs/titles
+  // or error strings, and retain the final sample even on a timeout.
+  bool recovery_attempted = false;
+  bool recovery_title_matches = false, recovery_address_matches = false;
+  bool recovery_load_complete = false, recovery_idle = false;
+  bool recovery_error_text_empty = false, recovery_failed_url_empty = false;
+  int recovery_previous_error = 0, recovery_http_status = 0, recovery_error_code = 0;
+  std::uint64_t recovery_observations = 0;
+  TrustedGesture download_gesture, policy_gesture;
+  std::array<std::string, 4> policy_results{"not-run", "not-run", "not-run", "not-run"};
+  std::string creative_result = "not-run";
   std::string lifecycle_phase;
   bool phase_reached = false;
   std::uint64_t resize_baseline_generation = 0;
@@ -249,25 +315,50 @@ int Probe(int argc, char** argv, const CefMainArgs& main_args, CefRefPtr<CefApp>
       navigate("open " + origin + "/redirect"); wait_page("PAGE:a:");
       navigate("open " + origin + "/network-error");
       Require(PumpUntil(client, [&] { return client->load_error_code() != 0; }), "network failure not reported");
-      // A distinct page marker proves recovery did not accept retained title
-      // state from an earlier visit to /b while Chromium schedules navigation.
-      navigate("open " + origin + "/recovered"); wait_page("PAGE:recovered:");
-      Require(client->Status().url == origin + "/recovered" &&
-              client->http_status_code() == 200,
-              "recovery did not commit the expected successful page");
-      Require(client->load_error_code() == 0 && client->load_error_text().empty() &&
-              client->failed_url().empty(), "new navigation retained stale error");
+      // The distinct title, address notification, load completion and HTTP
+      // result can become observable in different owner-pump iterations.
+      // Require all former assertions together within the existing bounded
+      // wait, not a title-only early return followed by a one-shot sample.
+      recovery_previous_error = client->load_error_code();
+      recovery_attempted = true;
+      const std::string recovery_url = origin + "/recovered";
+      navigate("open " + recovery_url);
+      const bool recovered = PumpUntil(client, [&] {
+        const auto state = client->Status();
+        ++recovery_observations;
+        recovery_title_matches = !state.title_truncated && state.title.starts_with("PAGE:recovered:");
+        recovery_address_matches = !state.url_truncated && state.url == recovery_url;
+        recovery_load_complete = client->load_complete();
+        recovery_idle = !state.loading;
+        recovery_http_status = client->http_status_code();
+        recovery_error_code = client->load_error_code();
+        recovery_error_text_empty = client->load_error_text().empty();
+        recovery_failed_url_empty = client->failed_url().empty();
+        return recovery_title_matches && recovery_address_matches &&
+            recovery_load_complete && recovery_idle && recovery_http_status == 200 &&
+            recovery_error_code == 0 && recovery_error_text_empty && recovery_failed_url_empty;
+      });
+      Require(recovered, "recovery did not converge to the expected committed successful page (see navigation_recovery evidence)");
+      ++verified_transitions;
     } else if (scenario == "policies") {
       wait_page("READY:policies");
       Require(PumpUntil(client, [&] { return frames->SnapshotState().view_generation > 0; }), "policy page has no paint");
-      Click(client);
+      ClickTrusted(client, "policies", policy_gesture, [&](std::string_view title) {
+        return ReadPolicyResults(title, policy_results);
+      });
       Require(PumpUntil(client, [&] {
-        return client->MainTitle().starts_with("PASS:") || client->MainTitle().starts_with("FAIL:");
-      }), "policy JS promises did not settle");
-      Require(client->MainTitle() == "PASS:policies", "page observed a policy grant or popup");
-      Require(client->Status().denied_popups > 0, "window.open denial did not pass through host policy");
-      Require(client->Status().denied_permissions > 0, "permissions not exercised");
-      Require(client->Status().denied_media > 0, "media request did not reach explicit host denial");
+        if (!ReadPolicyResults(client->MainTitle(), policy_results)) return false;
+        return std::none_of(policy_results.begin(), policy_results.end(),
+                            [](const auto& result) { return result == "pending"; });
+      }), "policy JS promises did not settle (see policy_results)");
+      Require(std::all_of(policy_results.begin(), policy_results.end(),
+                         [](const auto& result) { return result == "denied"; }),
+              "page observed a policy grant or an unqualified denial (see policy_results)");
+      Require(PumpUntil(client, [&] {
+        const auto state = client->Status();
+        return state.denied_popups > 0 && state.denied_permissions > 0 &&
+               state.denied_media > 0;
+      }), "required explicit host denial callbacks not all observed");
     } else if (scenario.starts_with("download-")) {
       wait_page("READY:download");
       if (!default_downloads.empty()) {
@@ -280,7 +371,9 @@ int Probe(int argc, char** argv, const CefMainArgs& main_args, CefRefPtr<CefApp>
             "download.default_directory", value, error), "cannot bound default download directory");
       }
       Require(PumpUntil(client, [&] { return frames->SnapshotState().view_generation > 0; }), "download page has no paint");
-      Click(client);
+      ClickTrusted(client, "download", download_gesture, [](std::string_view title) {
+        return title == "CLICK:download";
+      });
       const bool allowed = scenario == "download-allow";
       Require(PumpUntil(client, [&] { const auto state = client->Status();
         return allowed ? state.completed_downloads > 0 : state.denied_downloads > 0;
@@ -290,6 +383,41 @@ int Probe(int argc, char** argv, const CefMainArgs& main_args, CefRefPtr<CefApp>
         Require(client->Status().completed_downloads == 0, "denied download completed");
       }
       // Python additionally checks actual file contents and no writes on denial.
+    } else if (scenario == "creative") {
+      // Only this bounded loopback fixture can contribute capability evidence.
+      Require(PumpUntil(client, [&] {
+        return client->load_complete() && client->MainTitle().starts_with("CREATIVE:canvas=");
+      }, 20000), "creative capability observations did not settle");
+      const auto title = client->MainTitle();
+      // Preserve a strict bounded vocabulary of all five capability outcomes,
+      // including adverse evidence. Never serialize an arbitrary page title.
+      std::string_view rest(title);
+      bool syntax = rest.starts_with("CREATIVE:");
+      if (syntax) rest.remove_prefix(9);
+      bool valid = syntax;
+      for (const auto* key : {"canvas=", "video=", "audio=", "webgl=", "webgpu="}) {
+        if (!syntax || !rest.starts_with(key)) { syntax = false; break; }
+        rest.remove_prefix(std::char_traits<char>::length(key));
+        const auto delimiter = rest.find(';');
+        const auto value = rest.substr(0, delimiter);
+        if (value != "pass" && value != "fail" && value != "timeout" &&
+            value != "unavailable") { syntax = false; break; }
+        const bool gpu = std::string_view(key).starts_with("web");
+        valid = valid && (value == "pass" || (gpu && value == "unavailable"));
+        if (std::string_view(key) == "webgpu=") {
+          if (delimiter != std::string_view::npos) syntax = false;
+          rest = {};
+        } else {
+          if (delimiter == std::string_view::npos) { syntax = false; break; }
+          rest.remove_prefix(delimiter + 1);
+        }
+      }
+      creative_result = syntax ? title.substr(9) : "invalid-or-failed";
+      Require(syntax && valid, "creative capability result: " + creative_result);
+      Require(PumpUntil(client, [&] {
+        return frames->SnapshotState().view_generation >= 3;
+      }), "creative fixture did not produce successive OSR paints");
+      ++verified_transitions;
     } else if (scenario == "tls") {
       Require(PumpUntil(client, [&] { return client->load_error_code() != 0; }), "invalid TLS certificate was not rejected");
       Require(!client->MainTitle().starts_with("PAGE:"), "untrusted HTTPS page executed");
@@ -347,6 +475,17 @@ int Probe(int argc, char** argv, const CefMainArgs& main_args, CefRefPtr<CefApp>
       << ",\"private\":" << (private_mode ? "true" : "false")
       << ",\"profile_cleanup_attempts\":" << profile.cleanup_attempts()
       << ",\"verified_page_transitions\":" << verified_transitions
+      << ",\"download_hover_observed\":" << (download_gesture.hover ? "true" : "false")
+      << ",\"download_press_observed\":" << (download_gesture.press ? "true" : "false")
+      << ",\"download_click_observed\":" << (download_gesture.click ? "true" : "false")
+      << ",\"policy_hover_observed\":" << (policy_gesture.hover ? "true" : "false")
+      << ",\"policy_press_observed\":" << (policy_gesture.press ? "true" : "false")
+      << ",\"policy_click_observed\":" << (policy_gesture.click ? "true" : "false")
+      << ",\"policy_results\":{\"popup\":\"" << policy_results[0]
+      << "\",\"notification\":\"" << policy_results[1]
+      << "\",\"geolocation\":\"" << policy_results[2]
+      << "\",\"media\":\"" << policy_results[3] << "\"}"
+      << ",\"creative_result\":\"" << creative_result << "\""
       << ",\"denied_popups\":" << status.denied_popups
       << ",\"denied_permissions\":" << status.denied_permissions
       << ",\"denied_media\":" << status.denied_media
@@ -354,6 +493,19 @@ int Probe(int argc, char** argv, const CefMainArgs& main_args, CefRefPtr<CefApp>
       << ",\"completed_downloads\":" << status.completed_downloads
       << ",\"denied_certificates\":" << status.denied_certificates;
   write_resize_evidence(out);
+  if (scenario == "navigation") {
+    out << ",\"navigation_recovery\":{\"attempted\":" << (recovery_attempted ? "true" : "false")
+        << ",\"previous_error_code\":" << recovery_previous_error
+        << ",\"observations\":" << recovery_observations
+        << ",\"title_matches\":" << (recovery_title_matches ? "true" : "false")
+        << ",\"address_matches\":" << (recovery_address_matches ? "true" : "false")
+        << ",\"load_complete\":" << (recovery_load_complete ? "true" : "false")
+        << ",\"idle\":" << (recovery_idle ? "true" : "false")
+        << ",\"http_status\":" << recovery_http_status
+        << ",\"error_code\":" << recovery_error_code
+        << ",\"error_text_empty\":" << (recovery_error_text_empty ? "true" : "false")
+        << ",\"failed_url_empty\":" << (recovery_failed_url_empty ? "true" : "false") << "}";
+  }
   out << ",\"callbacks\":";
   WriteCallbackStatusJson(out, callbacks);
   out << ',';

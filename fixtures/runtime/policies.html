@@ -1,18 +1,58 @@
-<!doctype html><meta charset="utf-8"><title>READY:policies</title>
-<style>body{margin:0}button{position:absolute;left:10px;top:10px;width:200px;height:50px}</style>
+<!doctype html><meta charset="utf-8"><title>INITIAL:policies</title>
+<style>body{margin:0;background:#123;color:white}button{position:absolute;left:10px;top:10px;width:200px;height:50px;background:#cef;color:#123}</style>
 <button id="probe">Test denied capabilities</button>
 <script>
-document.getElementById('probe').onclick = async () => {
+'use strict';
+const probe = document.getElementById('probe');
+let stage = 0;
+const results = {popup:'pending', notification:'pending', geolocation:'pending', media:'pending'};
+function publish() {
+  document.title = 'CLICK:policies:' + Object.entries(results).map(([key,value]) => key+'='+value).join(';');
+}
+function settle(key, result) {
+  if (results[key] !== 'pending') return;
+  results[key] = result;
+  publish();
+}
+probe.addEventListener('pointermove', e => {
+  if (e.isTrusted && stage === 0) { stage = 1; document.title = 'HOVER:policies'; }
+});
+probe.addEventListener('pointerdown', e => {
+  if (e.isTrusted && e.button === 0 && stage === 1) { stage = 2; document.title = 'PRESS:policies'; }
+});
+probe.addEventListener('click', e => {
+  if (!e.isTrusted || e.button !== 0 || stage !== 2) { e.preventDefault(); return; }
+  stage = 3;
+  // Cumulative ledger: a fast final result cannot overwrite the click
+  // acknowledgement. Initiate each request in the same trusted handler.
+  publish();
   try {
     const popup = window.open('/popup', '_blank');
-    const notification = Notification.requestPermission().then(x => x === 'denied');
-    const geolocation = new Promise(resolve => navigator.geolocation.getCurrentPosition(
-      () => resolve(false), error => resolve(error.code === 1), {timeout:5000}));
-    const media = navigator.mediaDevices.getUserMedia({audio:true,video:true}).then(stream => {
-      stream.getTracks().forEach(track => track.stop()); return false;
-    }, error => error.name === 'NotAllowedError');
-    const results = await Promise.all([notification, geolocation, media]);
-    document.title = (popup === null && results.every(Boolean) ? 'PASS:' : 'FAIL:') + 'policies';
-  } catch { document.title = 'FAIL:policies-exception'; }
-};
+    settle('popup', popup === null ? 'denied' : 'not-denied');
+    if (popup) popup.close();
+  } catch { settle('popup','error'); }
+  try {
+    Notification.requestPermission().then(
+      value => settle('notification', value === 'denied' ? 'denied' : 'not-denied'),
+      () => settle('notification','error'));
+  } catch { settle('notification','error'); }
+  try {
+    navigator.geolocation.getCurrentPosition(
+      () => settle('geolocation','not-denied'),
+      error => settle('geolocation', error.code === 1 ? 'denied' : 'not-denied'),
+      {timeout:5000});
+  } catch { settle('geolocation','error'); }
+  try {
+    navigator.mediaDevices.getUserMedia({audio:true,video:true}).then(stream => {
+      stream.getTracks().forEach(track => track.stop());
+      settle('media','not-denied');
+    }, error => settle('media', error.name === 'NotAllowedError' ? 'denied' : 'not-denied'));
+  } catch { settle('media','error'); }
+  // Timeout, error, absence of a capability and granted results are never
+  // accepted as evidence of explicit policy denial.
+  setTimeout(() => { for (const key of Object.keys(results)) settle(key,'timeout'); }, 9000);
+});
+requestAnimationFrame(() => requestAnimationFrame(() => {
+  if (stage === 0) document.title = 'READY:policies';
+}));
 </script>

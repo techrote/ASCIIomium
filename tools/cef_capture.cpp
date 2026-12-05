@@ -61,7 +61,7 @@ bool ParsePositiveInt(std::string_view text, int* value) {
 void PrintUsage() {
   std::cout
       << "Usage: asciiomium_cef_capture [options]\n"
-      << "  --fixture NAME          index|flat-ui|colour-ramps|raster-imagery|motion-scroll|input-focus\n"
+      << "  --fixture NAME          index|flat-ui|colour-ramps|raster-imagery|motion-scroll|input-focus|creative-lab\n"
       << "  --url URL               load an explicit URL instead of a bundled fixture\n"
       << "  --width N --height N    initial OSR view size (default 640x360)\n"
       << "  --resize-width N --resize-height N\n"
@@ -149,6 +149,7 @@ std::string FixtureFileName(std::string_view fixture) {
   if (fixture == "raster-imagery") return "raster-imagery.html";
   if (fixture == "motion-scroll") return "motion-scroll.html";
   if (fixture == "input-focus") return "input-focus.html";
+  if (fixture == "creative-lab") return "creative-lab.html";
   return {};
 }
 

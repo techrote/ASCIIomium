@@ -309,6 +309,7 @@ jobs:
             --report .\build\live-input-release.json
 
       - name: Validate Release keyboard-to-CEF acceptance
+        id: live_input_gate
         shell: pwsh
         run: |
           $data = Get-Content -Raw .\build\live-input-release.json | ConvertFrom-Json
@@ -354,11 +355,16 @@ jobs:
             build/runtime-probes/*
           if-no-files-found: warn
 
+      # Preserve downstream evidence on a failed browser-runtime probe after
+      # all native and inherited live-input prerequisites passed. Neither
+      # step uses continue-on-error; package admission still requires success.
       - name: Qualify differential output against paired CEF frames
+        if: ${{ !cancelled() && steps.live_input_gate.outcome == 'success' }}
         shell: pwsh
         run: .\tools\verify_differential_emission.ps1 -BinaryDirectory build/bin/RELEASE -OutputDirectory build/differential-evidence
 
       - name: Qualify structured runtime telemetry and benchmarks
+        if: ${{ !cancelled() && steps.live_input_gate.outcome == 'success' }}
         shell: pwsh
         run: .\tools\verify_runtime_telemetry.ps1 -BinaryDirectory build/bin/RELEASE -OutputDirectory build/telemetry-evidence
 
