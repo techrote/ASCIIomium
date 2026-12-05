@@ -323,7 +323,13 @@ def main() -> None:
                     save()
             run("after-ownership-release", "storage-read", ["--profile", a])
             run("navigation-history-reload-stop-recovery", "navigation", ["--private"])
-            run("popup-permission-denial", "policies", ["--private"])
+            policy = run("popup-permission-denial", "policies", ["--private"])
+            probe = policy["probe"]
+            assert all(probe[key] for key in ("policy_hover_observed", "policy_press_observed", "policy_click_observed")), "policy trusted gesture incomplete"
+            assert probe["policy_results"] == dict.fromkeys(("popup", "notification", "geolocation", "media"), "denied"), "page did not observe four explicit denials"
+            assert all(probe[key] > 0 for key in ("denied_popups", "denied_permissions", "denied_media")), "host denial callbacks missing"
+            assert http.snapshot()["http_requests"].get("/popup", 0) == 0, "denied popup reached server"
+            save()
             fallback = temp / "chromium-default-downloads"
             fallback.mkdir()
             before = http.snapshot()["http_requests"].get("/download", 0)

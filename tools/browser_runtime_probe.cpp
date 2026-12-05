@@ -82,21 +82,75 @@ bool PumpUntil(CefRefPtr<OsrClient> client, const std::function<bool()>& conditi
   return false;
 }
 
-void Click(CefRefPtr<OsrClient> client) {
-  CefPointerDispatch event;
-  event.kind = CefPointerDispatchKind::Move;
-  event.event.x = 40;
-  event.event.y = 30;
-  Require(client->SendPointerEvent(event), "pointer move failed");
-  event.kind = CefPointerDispatchKind::Click;
-  event.button = asciiomium::input::PointerButton::Left;
-  event.click_count = 1;
-  event.mouse_up = false;
-  Require(client->SendPointerEvent(event), "pointer down failed");
-  // Separate the gesture edges across real browser pump iterations.
-  PumpUntil(client, [] { return false; }, 60);
-  event.mouse_up = true;
-  Require(client->SendPointerEvent(event), "pointer up failed");
+// Probe-only, bounded readiness handshake. Both loopback targets occupy the
+// same known rectangle. Retry only non-activating pointer moves until the
+// renderer acknowledges hit-test readiness. Send exactly one press/release
+// pair and preserve partial observations even when qualification fails.
+struct TrustedGesture {
+  bool hover = false, press = false, click = false;
+};
+
+void ClickTrusted(CefRefPtr<OsrClient> client, std::string_view fixture,
+                  TrustedGesture& observed,
+                  const std::function<bool(std::string_view)>& clicked) {
+  const std::string hover_title = "HOVER:" + std::string(fixture);
+  const std::string press_title = "PRESS:" + std::string(fixture);
+  CefPointerDispatch gesture{};
+  gesture.kind = CefPointerDispatchKind::Move;
+  auto next_move = Clock::now();
+  bool alternate = false;
+  observed.hover = PumpUntil(client, [&] {
+    if (client->MainTitle() == hover_title) return true;
+    if (Clock::now() >= next_move) {
+      gesture.event.x = alternate ? 40 : 42;
+      gesture.event.y = 30;
+      alternate = !alternate;
+      Require(client->SendPointerEvent(gesture), "trusted pointer move rejected");
+      next_move = Clock::now() + std::chrono::milliseconds(100);
+    }
+    return false;
+  });
+  Require(observed.hover, std::string(fixture) + " did not acknowledge trusted pointer move");
+  gesture.kind = CefPointerDispatchKind::Click;
+  gesture.button = asciiomium::input::PointerButton::Left;
+  gesture.click_count = 1;
+  gesture.mouse_up = false;
+  gesture.event.modifiers = EVENTFLAG_LEFT_MOUSE_BUTTON;
+  Require(client->SendPointerEvent(gesture), "trusted pointer press rejected");
+  observed.press = PumpUntil(client, [&] {
+    return client->MainTitle() == press_title;
+  });
+  // Always release the single press, including the missing-ack case.
+  gesture.mouse_up = true;
+  gesture.event.modifiers = 0;
+  Require(client->SendPointerEvent(gesture), "trusted pointer release rejected");
+  Require(observed.press, std::string(fixture) + " did not acknowledge trusted pointer press");
+  observed.click = PumpUntil(client, [&] { return clicked(client->MainTitle()); });
+  Require(observed.click, std::string(fixture) + " did not acknowledge trusted click");
+}
+
+// Parse only the test fixture's bounded vocabulary. A page title is never
+// copied into an evidence report, even when a permission request fails.
+constexpr std::array<std::string_view, 4> kPolicyKeys{
+    "popup=", "notification=", "geolocation=", "media="};
+bool ReadPolicyResults(std::string_view title, std::array<std::string, 4>& results) {
+  constexpr std::string_view prefix = "CLICK:policies:";
+  if (!title.starts_with(prefix)) return false;
+  title.remove_prefix(prefix.size());
+  std::array<std::string, 4> next;
+  for (std::size_t i = 0; i < kPolicyKeys.size(); ++i) {
+    if (!title.starts_with(kPolicyKeys[i])) return false;
+    title.remove_prefix(kPolicyKeys[i].size());
+    const auto delimiter = title.find(';');
+    if ((i + 1 == kPolicyKeys.size()) != (delimiter == std::string_view::npos)) return false;
+    const auto value = title.substr(0, delimiter);
+    if (value != "pending" && value != "denied" && value != "not-denied" &&
+        value != "error" && value != "timeout") return false;
+    next[i] = value;
+    if (delimiter != std::string_view::npos) title.remove_prefix(delimiter + 1);
+  }
+  results = std::move(next);
+  return true;
 }
 
 int Probe(int argc, char** argv, const CefMainArgs& main_args, CefRefPtr<CefApp> app) {
@@ -169,9 +223,8 @@ int Probe(int argc, char** argv, const CefMainArgs& main_args, CefRefPtr<CefApp>
   bool recovery_error_text_empty = false, recovery_failed_url_empty = false;
   int recovery_previous_error = 0, recovery_http_status = 0, recovery_error_code = 0;
   std::uint64_t recovery_observations = 0;
-  bool download_hover_observed = false;
-  bool download_press_observed = false;
-  bool download_click_observed = false;
+  TrustedGesture download_gesture, policy_gesture;
+  std::array<std::string, 4> policy_results{"not-run", "not-run", "not-run", "not-run"};
   std::string creative_result = "not-run";
   std::string lifecycle_phase;
   bool phase_reached = false;
@@ -290,14 +343,22 @@ int Probe(int argc, char** argv, const CefMainArgs& main_args, CefRefPtr<CefApp>
     } else if (scenario == "policies") {
       wait_page("READY:policies");
       Require(PumpUntil(client, [&] { return frames->SnapshotState().view_generation > 0; }), "policy page has no paint");
-      Click(client);
+      ClickTrusted(client, "policies", policy_gesture, [&](std::string_view title) {
+        return ReadPolicyResults(title, policy_results);
+      });
       Require(PumpUntil(client, [&] {
-        return client->MainTitle().starts_with("PASS:") || client->MainTitle().starts_with("FAIL:");
-      }), "policy JS promises did not settle");
-      Require(client->MainTitle() == "PASS:policies", "page observed a policy grant or popup");
-      Require(client->Status().denied_popups > 0, "window.open denial did not pass through host policy");
-      Require(client->Status().denied_permissions > 0, "permissions not exercised");
-      Require(client->Status().denied_media > 0, "media request did not reach explicit host denial");
+        if (!ReadPolicyResults(client->MainTitle(), policy_results)) return false;
+        return std::none_of(policy_results.begin(), policy_results.end(),
+                            [](const auto& result) { return result == "pending"; });
+      }), "policy JS promises did not settle (see policy_results)");
+      Require(std::all_of(policy_results.begin(), policy_results.end(),
+                         [](const auto& result) { return result == "denied"; }),
+              "page observed a policy grant or an unqualified denial (see policy_results)");
+      Require(PumpUntil(client, [&] {
+        const auto state = client->Status();
+        return state.denied_popups > 0 && state.denied_permissions > 0 &&
+               state.denied_media > 0;
+      }), "required explicit host denial callbacks not all observed");
     } else if (scenario.starts_with("download-")) {
       wait_page("READY:download");
       if (!default_downloads.empty()) {
@@ -310,43 +371,9 @@ int Probe(int argc, char** argv, const CefMainArgs& main_args, CefRefPtr<CefApp>
             "download.default_directory", value, error), "cannot bound default download directory");
       }
       Require(PumpUntil(client, [&] { return frames->SnapshotState().view_generation > 0; }), "download page has no paint");
-      // A committed document and an old view paint do not establish compositor
-      // hit-test readiness. Require trusted DOM acknowledgements, then send
-      // exactly one press/release pair. No retry of the actual download.
-      CefPointerDispatch gesture{};
-      gesture.kind = CefPointerDispatchKind::Move;
-      auto next_move = Clock::now();
-      bool alternate = false;
-      download_hover_observed = PumpUntil(client, [&] {
-        if (client->MainTitle() == "HOVER:download") return true;
-        if (Clock::now() >= next_move) {
-          gesture.event.x = alternate ? 40 : 42;
-          gesture.event.y = 30;
-          alternate = !alternate;
-          Require(client->SendPointerEvent(gesture), "download pointer move rejected");
-          next_move = Clock::now() + std::chrono::milliseconds(100);
-        }
-        return false;
+      ClickTrusted(client, "download", download_gesture, [](std::string_view title) {
+        return title == "CLICK:download";
       });
-      Require(download_hover_observed, "download fixture did not receive trusted pointer move");
-      gesture.kind = CefPointerDispatchKind::Click;
-      gesture.button = asciiomium::input::PointerButton::Left;
-      gesture.click_count = 1;
-      gesture.mouse_up = false;
-      gesture.event.modifiers = EVENTFLAG_LEFT_MOUSE_BUTTON;
-      Require(client->SendPointerEvent(gesture), "download pointer press rejected");
-      download_press_observed = PumpUntil(client, [&] {
-        return client->MainTitle() == "PRESS:download";
-      });
-      // Always release the single press, including the missing-ack case.
-      gesture.mouse_up = true;
-      gesture.event.modifiers = 0;
-      Require(client->SendPointerEvent(gesture), "download pointer release rejected");
-      Require(download_press_observed, "download fixture did not receive trusted pointer press");
-      download_click_observed = PumpUntil(client, [&] {
-        return client->MainTitle() == "CLICK:download";
-      });
-      Require(download_click_observed, "download fixture did not receive trusted click");
       const bool allowed = scenario == "download-allow";
       Require(PumpUntil(client, [&] { const auto state = client->Status();
         return allowed ? state.completed_downloads > 0 : state.denied_downloads > 0;
@@ -448,9 +475,16 @@ int Probe(int argc, char** argv, const CefMainArgs& main_args, CefRefPtr<CefApp>
       << ",\"private\":" << (private_mode ? "true" : "false")
       << ",\"profile_cleanup_attempts\":" << profile.cleanup_attempts()
       << ",\"verified_page_transitions\":" << verified_transitions
-      << ",\"download_hover_observed\":" << (download_hover_observed ? "true" : "false")
-      << ",\"download_press_observed\":" << (download_press_observed ? "true" : "false")
-      << ",\"download_click_observed\":" << (download_click_observed ? "true" : "false")
+      << ",\"download_hover_observed\":" << (download_gesture.hover ? "true" : "false")
+      << ",\"download_press_observed\":" << (download_gesture.press ? "true" : "false")
+      << ",\"download_click_observed\":" << (download_gesture.click ? "true" : "false")
+      << ",\"policy_hover_observed\":" << (policy_gesture.hover ? "true" : "false")
+      << ",\"policy_press_observed\":" << (policy_gesture.press ? "true" : "false")
+      << ",\"policy_click_observed\":" << (policy_gesture.click ? "true" : "false")
+      << ",\"policy_results\":{\"popup\":\"" << policy_results[0]
+      << "\",\"notification\":\"" << policy_results[1]
+      << "\",\"geolocation\":\"" << policy_results[2]
+      << "\",\"media\":\"" << policy_results[3] << "\"}"
       << ",\"creative_result\":\"" << creative_result << "\""
       << ",\"denied_popups\":" << status.denied_popups
       << ",\"denied_permissions\":" << status.denied_permissions
