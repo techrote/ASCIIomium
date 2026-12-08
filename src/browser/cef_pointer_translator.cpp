@@ -113,6 +113,18 @@ std::optional<CefPointerDispatch> TranslatePointerEvent(
 }
 
 
+PointerInputAdmission ResolvePointerAdmission(
+    const asciiomium::input::PointerEvent& input,
+    const std::function<asciiomium::geometry::ViewportSnapshot()>& current_viewport,
+    bool command_active, bool overlay_visible) {
+  PointerInputAdmission result;
+  result.viewport = current_viewport();
+  result.blocked_by_host = command_active ||
+      (overlay_visible && result.viewport.valid() &&
+       input.row == result.viewport.transform->terminal_rows() - 1);
+  return result;
+}
+
 std::optional<CefPointerDispatch> CefPointerController::Translate(
     const asciiomium::input::PointerEvent& input,
     const asciiomium::geometry::ViewportSnapshot& viewport,

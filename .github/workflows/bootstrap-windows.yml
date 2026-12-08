@@ -330,6 +330,29 @@ jobs:
           if (-not $data.runtime.terminal_restored) { throw 'input live teardown did not complete' }
           if (-not $data.runtime.closed_cleanly) { throw 'CEF did not close cleanly after input run' }
 
+      - name: Qualify independent VT replay and paired throughput
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force build/renaissance-vt | Out-Null
+          .\build\bin\RELEASE\asciiomium_vt_corpus.exe --frames 1000 --output build/renaissance-vt/corpus.jsonl
+          if ($LASTEXITCODE -ne 0) { throw 'native VT corpus failed' }
+          python tools/verify_vt_replay.py --corpus build/renaissance-vt/corpus.jsonl --report build/renaissance-vt/replay.json
+          if ($LASTEXITCODE -ne 0) { throw 'independent VT replay failed' }
+          .\build\bin\RELEASE\asciiomium_vt_throughput_benchmark.exe --samples 120 --json build/renaissance-vt/throughput.json
+          if ($LASTEXITCODE -ne 0) { throw 'paired native VT benchmark failed' }
+          python tools/verify_vt_throughput.py --input build/renaissance-vt/throughput.json --output build/renaissance-vt/receipt.json --require-windows-metrics
+          if ($LASTEXITCODE -ne 0) { throw 'independent VT benchmark receipt failed' }
+          Get-Content -Raw build/renaissance-vt/replay.json
+          Get-Content -Raw build/renaissance-vt/receipt.json
+
+      - name: Upload independent VT qualification
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: asciiomium-renaissance-vt
+          path: build/renaissance-vt/
+          if-no-files-found: warn
+
       - name: Qualify real CEF browser runtime
         shell: pwsh
         run: python tests/verify_browser_runtime.py --exe build/bin/RELEASE/asciiomium_runtime_probe.exe --output build/browser-runtime-evidence.json --lifecycle-cycles 10

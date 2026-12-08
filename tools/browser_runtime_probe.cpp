@@ -19,6 +19,7 @@
 #include "app/build_info.h"
 #include "browser/browser_commands.h"
 #include "browser/cef_pointer_translator.h"
+#include "browser_interaction_probe.h"
 #include "browser/cef_runtime_session.h"
 #include "browser/private_process.h"
 #include "browser/runtime_app.h"
@@ -175,9 +176,9 @@ int Probe(int argc, char** argv, const CefMainArgs& main_args, CefRefPtr<CefApp>
   Require(LoopbackOrigin(origin),
           "qualification probe is restricted to loopback fixtures");
   Require(!scenario.empty() && !report.empty(), "scenario and report required");
-  constexpr std::array<std::string_view, 15> scenarios{
+  constexpr std::array<std::string_view, 16> scenarios{
       "storage-write", "storage-read", "storage-empty", "navigation", "policies",
-      "download-deny", "download-allow", "creative", "tls", "hold", "lifecycle-ready",
+      "download-deny", "download-allow", "creative", "interaction", "tls", "hold", "lifecycle-ready",
       "lifecycle-before-created", "lifecycle-navigation-requested", "lifecycle-held-load",
       "lifecycle-resize-requested"};
   Require(std::find(scenarios.begin(), scenarios.end(), std::string_view(scenario)) != scenarios.end(),
@@ -207,6 +208,7 @@ int Probe(int argc, char** argv, const CefMainArgs& main_args, CefRefPtr<CefApp>
   else if (scenario.starts_with("download-")) path = "/download-page";
   else if (scenario == "policies") path = "/policies";
   else if (scenario == "creative") path = "/creative-lab.html";
+  else if (scenario == "interaction") path = "/interaction.html";
   else if (scenario == "lifecycle-held-load") path = "/lifecycle-held/" + run_id;
   else path = "/a";
   Require(CefBrowserHost::CreateBrowser(window, client, origin + path,
@@ -226,6 +228,7 @@ int Probe(int argc, char** argv, const CefMainArgs& main_args, CefRefPtr<CefApp>
   TrustedGesture download_gesture, policy_gesture;
   std::array<std::string, 4> policy_results{"not-run", "not-run", "not-run", "not-run"};
   std::string creative_result = "not-run";
+  qualification::InteractionEvidence interaction;
   std::string lifecycle_phase;
   bool phase_reached = false;
   std::uint64_t resize_baseline_generation = 0;
@@ -340,6 +343,10 @@ int Probe(int argc, char** argv, const CefMainArgs& main_args, CefRefPtr<CefApp>
       });
       Require(recovered, "recovery did not converge to the expected committed successful page (see navigation_recovery evidence)");
       ++verified_transitions;
+    } else if (scenario == "interaction") {
+      qualification::InteractionProbe interaction_probe(client, frames, origin, interaction);
+      interaction_probe.Run();
+      verified_transitions += 1 + 2 * interaction.repeated_navigation_cycles;
     } else if (scenario == "policies") {
       wait_page("READY:policies");
       Require(PumpUntil(client, [&] { return frames->SnapshotState().view_generation > 0; }), "policy page has no paint");
@@ -493,6 +500,10 @@ int Probe(int argc, char** argv, const CefMainArgs& main_args, CefRefPtr<CefApp>
       << ",\"completed_downloads\":" << status.completed_downloads
       << ",\"denied_certificates\":" << status.denied_certificates;
   write_resize_evidence(out);
+  if (scenario == "interaction") {
+    out << ",\"interaction\":";
+    interaction.WriteJson(out);
+  }
   if (scenario == "navigation") {
     out << ",\"navigation_recovery\":{\"attempted\":" << (recovery_attempted ? "true" : "false")
         << ",\"previous_error_code\":" << recovery_previous_error

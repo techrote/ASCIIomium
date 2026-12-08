@@ -64,7 +64,9 @@ $pages = @(
   "raster-imagery.html",
   "motion-scroll.html",
   "input-focus.html",
-  "creative-lab.html"
+  "creative-lab.html",
+  "render-lab.html",
+  "interaction.html"
 )
 foreach ($page in $pages) {
   if (-not (Test-Path (Join-Path $fixtureRoot $page))) {

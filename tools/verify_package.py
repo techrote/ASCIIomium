@@ -14,7 +14,7 @@ import tempfile
 import zipfile
 
 FIXTURE_FILES = {"common.css", "common.js", "index.html", "flat-ui.html", "colour-ramps.html",
-                 "raster-imagery.html", "motion-scroll.html", "input-focus.html", "creative-lab.html", "creative-motion.webm"}
+                 "raster-imagery.html", "motion-scroll.html", "input-focus.html", "creative-lab.html", "creative-motion.webm", "render-lab.html", "interaction.html", "interaction-frame.html"}
 PACKAGE_FILES = {"asciiomium.exe", "asciiomium_live.exe", "browse.cmd", "README.txt",
                  "PROVENANCE.json", "cef-lock.json", "verify_package.py"}
 NOTICES = {"licenses/CEF-LICENSE.txt", "licenses/CEF-CREDITS.html"}

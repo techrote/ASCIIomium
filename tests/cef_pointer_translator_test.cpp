@@ -7,6 +7,7 @@
 #include <limits>
 
 #include "browser/cef_pointer_translator.h"
+#include "browser/browser_commands.h"
 #include "geometry/viewport_transform.h"
 #include "include/internal/cef_types.h"
 #include "input/pointer_event.h"
@@ -335,6 +336,86 @@ void TestCaptureCancellationAndInvalidGeometry() {
   Require(!controller.Translate(event, viewport, 120, 7), "wheel arithmetic overflow is rejected");
 }
 
+
+void TestSameBatchPublishedGeometryAdmission() {
+  using namespace asciiomium::input;
+  using namespace asciiomium::browser;
+  using namespace asciiomium::geometry;
+  ViewportState geometry;
+  ViewportConfig config{80, 40, 0, 1600, 900, 0.5, FitMode::Contain};
+  const auto before = geometry.Publish(ViewportTransform::Create(config)).snapshot;
+  CefPointerController pointer;
+  BrowserCommands commands;
+  VtInputParser parser;
+  int snapshots = 0, publications = 0, pointers = 0;
+  const std::function<ViewportSnapshot()> current = [&] { ++snapshots; return geometry.Snapshot(); };
+  // All events are decoded together, just like one native console mailbox
+  // drain. Geometry changes within this batch before the following SGR press.
+  const auto events = parser.Feed("\x1b\x0f" "render aspect 0.61\r\x1b[<0;41;16M");
+  for (const auto& decoded : events) {
+    if (!decoded.is_pointer()) {
+      BrowserCommand command;
+      Require(commands.Handle(decoded.event, &command), "host geometry command intercepted through real VT parser");
+      if (command.action == BrowserAction::RenderSettings) {
+        Require(command.argument == "aspect 0.61", "geometry-changing command payload is exact");
+        config.cell_aspect = 0.61;
+        const auto changed = geometry.Publish(ViewportTransform::Create(config));
+        Require(changed.changed, "host geometry command publishes a new transform");
+        ++publications;
+      }
+      continue;
+    }
+    const auto admission = ResolvePointerAdmission(decoded.pointer, current, commands.active(), false);
+    Require(!admission.blocked_by_host && admission.viewport.generation == before.generation + 1,
+            "actual pointer admission resolves the newly published geometry inside the same batch");
+    const auto dispatch = pointer.Translate(decoded.pointer, admission.viewport, 120, 1000);
+    const auto expected = geometry.Snapshot().transform->TerminalCellToBrowser(40, 15);
+    const auto stale = before.transform->TerminalCellToBrowser(40, 15);
+    Require(dispatch && expected && stale && *expected != *stale &&
+                dispatch->event.x == expected->x && dispatch->event.y == expected->y,
+            "same-batch pointer uses current mapping, with an adversarial different stale mapping");
+    ++pointers;
+  }
+  Require(publications == 1 && pointers == 1 && snapshots == 1,
+          "one render command and one pointer resolve authority at the point of dispatch");
+  const auto cancelled = pointer.CancelCapture();
+  Require(cancelled.size() == 2 && pointer.captured_buttons() == 0, "same-batch regression drains its admitted capture");
+}
+
+void TestHostOverlayReleaseAdmission() {
+  using namespace asciiomium::input;
+  using namespace asciiomium::browser;
+  using namespace asciiomium::geometry;
+  ViewportState geometry;
+  const auto published = geometry.Publish(MakeStretch()).snapshot;
+  const std::function<ViewportSnapshot()> current = [&] { return geometry.Snapshot(); };
+  CefPointerController pointer;
+  PointerEvent event;
+  event.kind = PointerEventKind::ButtonPress; event.button = PointerButton::Left;
+  event.column = 1; event.row = published.transform->terminal_rows() - 1;
+  const auto first = ResolvePointerAdmission(event, current, false, false);
+  Require(!first.blocked_by_host && pointer.Translate(event, first.viewport, 120, 1).has_value(),
+          "visible browser cell admits the initial press before a host overlay appears");
+  event.kind = PointerEventKind::ButtonRelease;
+  const auto overlay = ResolvePointerAdmission(event, current, false, true);
+  Require(overlay.blocked_by_host, "visible status row blocks a release as well as a new press");
+  const auto cancelled = pointer.CancelCapture();
+  Require(cancelled.size() == 2 && cancelled[0].mouse_leave && cancelled[1].mouse_up &&
+              cancelled[1].event.x < 0 && cancelled[1].event.y < 0 &&
+              pointer.captured_buttons() == 0,
+          "hidden-overlay release cancels outside and cannot activate the covered browser cell");
+  Require(!pointer.Translate(event, overlay.viewport, 120, 2),
+          "late release after host cancellation cannot resurrect the hidden click");
+  event.row = 0;
+  Require(!ResolvePointerAdmission(event, current, false, true).blocked_by_host,
+          "a status overlay does not block unrelated visible content rows");
+  Require(ResolvePointerAdmission(event, current, true, false).blocked_by_host,
+          "active command mode blocks releases anywhere");
+  const std::function<ViewportSnapshot()> suspended = [] { return ViewportSnapshot{}; };
+  Require(ResolvePointerAdmission(event, suspended, true, false).blocked_by_host,
+          "command admission remains blocked during invalid geometry");
+}
+
 }  // namespace
 
 int main() {
@@ -346,6 +427,8 @@ int main() {
   TestAdmittedCaptureAndOutsideRelease();
   TestMultiClickAndGeometryReset();
   TestCaptureCancellationAndInvalidGeometry();
+  TestSameBatchPublishedGeometryAdmission();
+  TestHostOverlayReleaseAdmission();
 
   if (failures != 0) {
     std::cerr << failures << " CEF pointer translator assertion(s) failed\n";

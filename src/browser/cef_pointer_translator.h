@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -37,6 +38,19 @@ struct CefPointerDispatch {
     const asciiomium::input::PointerEvent& input,
     const asciiomium::geometry::ViewportTransform& transform,
     int wheel_delta_per_notch);
+
+struct PointerInputAdmission {
+  asciiomium::geometry::ViewportSnapshot viewport;
+  bool blocked_by_host = false;
+};
+// Resolve authority at the actual event, not once before a batch that can
+// itself contain a geometry-changing host command. Host-covered cells block
+// releases too: the caller drains CancelCapture outside instead of clicking
+// browser content hidden behind the command/status row.
+[[nodiscard]] PointerInputAdmission ResolvePointerAdmission(
+    const asciiomium::input::PointerEvent& input,
+    const std::function<asciiomium::geometry::ViewportSnapshot()>& current_viewport,
+    bool command_active, bool overlay_visible);
 
 [[nodiscard]] std::string DescribeCefPointerDispatch(
     const CefPointerDispatch& dispatch);

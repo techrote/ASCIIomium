@@ -357,6 +357,26 @@ asciiomium_stage_cef_browser_runtime(asciiomium_live)
 asciiomium_stage_cef_browser_runtime(asciiomium_cef_capture)
 asciiomium_stage_cef_browser_runtime(asciiomium_runtime_probe)
 
+
+# Independent Renaissance oracles consume production pixels/cells but implement
+# their own decoding and receipt checks. They are not packaged as browser APIs.
+add_executable(asciiomium_adaptive_probe tools/adaptive_native_probe.cpp)
+target_link_libraries(asciiomium_adaptive_probe PRIVATE asciiomium_render)
+target_compile_features(asciiomium_adaptive_probe PRIVATE cxx_std_20)
+target_include_directories(asciiomium_adaptive_probe PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+add_dependencies(asciiomium_adaptive_probe asciiomium_refresh_build_identity)
+set_target_properties(asciiomium_adaptive_probe PROPERTIES FOLDER "Tools")
+
+add_executable(asciiomium_vt_corpus tools/vt_corpus.cpp)
+target_link_libraries(asciiomium_vt_corpus PRIVATE asciiomium_terminal asciiomium_render)
+target_compile_features(asciiomium_vt_corpus PRIVATE cxx_std_20)
+set_target_properties(asciiomium_vt_corpus PROPERTIES FOLDER "Tools")
+
+add_executable(asciiomium_vt_throughput_benchmark tools/vt_throughput_benchmark.cpp)
+target_link_libraries(asciiomium_vt_throughput_benchmark PRIVATE asciiomium_terminal asciiomium_render asciiomium_runtime)
+target_compile_features(asciiomium_vt_throughput_benchmark PRIVATE cxx_std_20)
+set_target_properties(asciiomium_vt_throughput_benchmark PROPERTIES FOLDER "Tools")
+
 enable_testing()
 add_executable(adaptive_glyph_tests tests/adaptive_glyph_test.cpp)
 target_link_libraries(adaptive_glyph_tests PRIVATE asciiomium_render)
@@ -365,6 +385,12 @@ add_executable(render_settings_tests tests/render_settings_test.cpp)
 target_link_libraries(render_settings_tests PRIVATE asciiomium_render_settings)
 add_test(NAME render_settings COMMAND "$<TARGET_FILE:render_settings_tests>")
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
+add_test(NAME vt_independent_decoder
+  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/verify_vt_replay.py" --self-test)
+add_test(NAME adaptive_native_probe
+  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/adaptive_native_probe_test.py"
+    --probe "$<TARGET_FILE:asciiomium_adaptive_probe>")
+set_tests_properties(adaptive_native_probe PROPERTIES TIMEOUT 120)
 add_test(NAME runtime_process_evidence
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime_process_test.py")
 set_tests_properties(runtime_process_evidence PROPERTIES TIMEOUT 60)

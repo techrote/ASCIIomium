@@ -128,6 +128,7 @@ struct FakeConsole {
   bool input_restored_before_reader_close = false;
   unsigned reader_opens = 0, reader_closes = 0;
   std::size_t zero_write = 256;
+  std::size_t excess_write = 256;
   DWORD write_limit = 0x7fffffffu;
   std::size_t pause_call = 256;
   Gate gate;
@@ -208,6 +209,10 @@ struct FakeConsole {
         auto& self = *static_cast<FakeConsole*>(context);
         const auto index = self.Record(Operation::Write);
         if (self.Fail(index)) return FALSE;
+        if (index == self.excess_write) {
+          *written = size + 1;  // Invalid driver progress, no access beyond payload.
+          return TRUE;
+        }
         *written = index == self.zero_write ? 0 : std::min(size, self.write_limit);
         {
           std::lock_guard lock(self.log_mutex);
@@ -421,21 +426,54 @@ void TestRestoreFailuresAndNoAllocation() {
 }
 
 void TestWriteFailureRollback() {
-  for (bool zero_progress : {false, true}) {
+  for (int fault : {0, 1, 2}) {
     FakeConsole console;
     TerminalSession session(FullOptions(), console.Input(), console.Output(), console.api);
     console.ResetLog();
     console.write_limit = 3;
-    if (zero_progress) console.zero_write = 1;
-    else console.fail[1] = true;
+    if (fault == 0) console.fail[1] = true;
+    else if (fault == 1) console.zero_write = 1;
+    else console.excess_write = 1;
     bool caught = false;
     try { session.Write("PAYLOAD"); }
     catch (const std::exception&) { caught = true; }
-    Require(caught, "partial output failure reaches the caller");
+    Require(caught && session.stop_requested(), "partial output failure reaches caller and requests stop");
+    const auto failed_calls = console.calls;
+    bool later_rejected = false;
+    try { session.Write("LATER"); }
+    catch (const std::logic_error&) { later_rejected = true; }
+    Require(later_rejected && console.calls == failed_calls,
+            "no payload is accepted after output authority was lost");
     Require(session.Restore().succeeded() && console.Baseline(),
             "partial output failure does not prevent terminal restoration");
     Require(console.Bytes() == "PAY" + CleanupBytes(),
             "cleanup follows accepted prefix after a partial write failure");
+  }
+}
+
+void TestPartialUtf8AndEmptyWrites() {
+  // Every byte boundary through CSI parameters and 2/3/4-byte UTF-8 is a legal
+  // short-write boundary. The complete stream must arrive once and in order.
+  const std::string payload = std::string("\x1b[H\x1b[38;2;255;17;0m") +
+      "\xC3\xA9\xE2\x96\x80\xF0\x9F\x98\x80" + "\x1b[H\x1b[0m";
+  for (DWORD limit = 1; limit <= 11; ++limit) {
+    FakeConsole console;
+    TerminalSession session(FullOptions(), console.Input(), console.Output(), console.api);
+    console.ResetLog();
+    console.write_limit = limit;
+    session.Write({});
+    Require(console.calls == 0 && console.Bytes().empty(),
+            "unchanged empty emission performs no console write or flush");
+    session.Write(payload);
+    Require(console.Bytes() == payload && !session.stop_requested(),
+            "arbitrary UTF-8/CSI short writes drain exact bytes without duplication");
+    const auto payload_calls = console.calls;
+    session.Write({});
+    Require(console.calls == payload_calls, "empty frame following output adds no write");
+    Require(session.Restore().succeeded() && console.Baseline(),
+            "short-write transport keeps normal restoration intact");
+    Require(console.Bytes() == payload + CleanupBytes(),
+            "restoration follows whole accepted frame and not an intermediate prefix");
   }
 }
 
@@ -621,6 +659,7 @@ int main() {
   TestRollbackAndRetryAcquisition();
   TestRestoreFailuresAndNoAllocation();
   TestWriteFailureRollback();
+  TestPartialUtf8AndEmptyWrites();
   TestSuccessfulAcquisitionUnwind();
   TestReaderStartupRollback();
   TestEmergencyWaitsForOwnedHandleRelease();

@@ -124,7 +124,8 @@ struct LiveEvidence {
   int terminal_rows = 0;
   std::uint64_t popup_composited_frames = 0;
   std::uint64_t composition_copies_avoided = 0;
-  std::uint64_t settings_changes = 0, settings_rejections = 0;
+  std::uint64_t settings_changes = 0, settings_rejections = 0, geometry_invalidations = 0;
+  bool final_frame_matches_configuration = false;
   asciiomium::runtime::TimingSeries acquisition_timing, composition_timing;
   asciiomium::runtime::TimingSeries renderer_timing, frame_timing, frame_interval_timing;
   std::string atlas_fingerprint;
@@ -524,6 +525,8 @@ std::string FixtureFileName(std::string_view fixture) {
   if (fixture == "motion-scroll") return "motion-scroll.html";
   if (fixture == "input-focus") return "input-focus.html";
   if (fixture == "creative-lab") return "creative-lab.html";
+  if (fixture == "render-lab") return "render-lab.html";
+  if (fixture == "interaction") return "interaction.html";
   return {};
 }
 
@@ -1054,6 +1057,8 @@ void WriteReport(const std::filesystem::path& path,
       << ",\"idle_iterations\":" << evidence.idle_iterations
       << ",\"popup_composited_frames\":" << evidence.popup_composited_frames
       << ",\"composition_copies_avoided\":" << evidence.composition_copies_avoided
+      << ",\"geometry_invalidations\":" << evidence.geometry_invalidations
+      << ",\"final_frame_matches_configuration\":" << (evidence.final_frame_matches_configuration ? "true" : "false")
       << ",\"last_vt_bytes\":" << evidence.last_vt_bytes
       << ",\"terminal_output\":"
       << (options.terminal_output ? "true" : "false")
@@ -1080,7 +1085,7 @@ double Milliseconds(Clock::time_point start, Clock::time_point end) {
 void ForwardInput(
     const std::vector<asciiomium::input::DecodedInputEvent>& decoded_events,
     CefRefPtr<asciiomium::browser::OsrClient> client,
-    const asciiomium::geometry::ViewportSnapshot& viewport_snapshot,
+    const std::function<asciiomium::geometry::ViewportSnapshot()>& current_viewport,
     const Options& options,
     LiveEvidence* evidence,
     asciiomium::browser::BrowserCommands* commands,
@@ -1095,9 +1100,16 @@ void ForwardInput(
     ++evidence->input_decoded_events;
 
     if (decoded.is_pointer()) {
-      const bool release = decoded.pointer.kind == asciiomium::input::PointerEventKind::ButtonRelease;
-      if (!release && (commands->active() || (overlay_visible && viewport_snapshot.valid() &&
-          decoded.pointer.row == viewport_snapshot.transform->terminal_rows() - 1))) continue;
+      const auto admission = asciiomium::browser::ResolvePointerAdmission(
+          decoded.pointer, current_viewport, commands->active(), overlay_visible);
+      const auto& viewport_snapshot = admission.viewport;
+      if (admission.blocked_by_host) {
+        // Never release an admitted drag onto browser content hidden by chrome.
+        for (const auto& cancellation : pointer_controller->CancelCapture()) {
+          if (client->SendPointerEvent(cancellation)) { ++evidence->pointer_cef_events; ++evidence->input_cef_events; }
+        }
+        continue;
+      }
       ++evidence->pointer_decoded_events;
       if (input_debug) {
         std::cerr << "[input] raw="
@@ -1447,6 +1459,7 @@ int BrowserProcessMain(Options options, const CefMainArgs& main_args,
       const auto action = asciiomium::app::ParseRenderCommand(options, command.argument, &next, &message);
       if (action == asciiomium::app::SettingsAction::Invalid) { ++evidence.settings_rejections; client->Notice(message); return; }
       if (action == asciiomium::app::SettingsAction::Inspect) { client->Notice(message); return; }
+      bool applied = false;
       try {
         if (action == asciiomium::app::SettingsAction::Save) {
           if (options.render_settings_file.empty()) { client->Notice("Choose --render-settings FILE at startup for rendering-only persistence."); return; }
@@ -1463,15 +1476,24 @@ int BrowserProcessMain(Options options, const CefMainArgs& main_args,
         Options next_options = options; static_cast<asciiomium::app::RenderSettings&>(next_options) = next;
         const auto transform = MakeViewportTransform(next_options, target_columns, target_rows);
         const auto config = prepared->Config(next);
-        for (const auto& release : pointer_controller.CancelCapture()) client->SendPointerEvent(release);
+        for (const auto& release : pointer_controller.CancelCapture()) {
+          if (client->SendPointerEvent(release)) { ++evidence.pointer_cef_events; ++evidence.input_cef_events; }
+        }
         viewport_snapshot = viewport_state.Publish(transform).snapshot;
         scheduler.Reconfigure(next.fps, next.deadline_pacing ? asciiomium::runtime::PacingPolicy::StartDeadline : asciiomium::runtime::PacingPolicy::CompletionDelay, Clock::now());
         options = std::move(next_options); resources = std::move(prepared); render_config = config;
-        resources->Record(&evidence); RecordGeometry(viewport_snapshot, &evidence); incremental.Reset();
-        force_full_repaint = true; scheduler.RequestRefresh();
+        // Commit safety before optional diagnostic string allocation: no stale
+        // previous display or old glyph/mask export may survive a settings change.
+        incremental.Reset(); have_terminal_frame = false; force_full_repaint = true;
+        scheduler.RequestRefresh(); ++evidence.settings_changes; applied = true;
         next_full_repaint = Clock::now() + std::chrono::milliseconds(options.full_repaint_ms);
-        ++evidence.settings_changes; client->Notice(message);
-      } catch (const std::exception& error) { ++evidence.settings_rejections; client->Notice("Rendering setting was not applied: " + std::string(error.what())); }
+        resources->Record(&evidence); RecordGeometry(viewport_snapshot, &evidence);
+        client->Notice(message);
+      } catch (const std::exception& error) {
+        if (!applied) ++evidence.settings_rejections;
+        client->Notice(std::string(applied ? "Rendering applied; diagnostic update failed: "
+            : "Rendering setting was not applied: ") + error.what());
+      }
     };
 
     auto refresh_terminal_geometry = [&]() {
@@ -1483,7 +1505,11 @@ int BrowserProcessMain(Options options, const CefMainArgs& main_args,
       force_full_repaint = true;
       scheduler.RequestRefresh();
       terminal_geometry_usable = false;
-      for (const auto& release : pointer_controller.CancelCapture()) client->SendPointerEvent(release);
+      have_terminal_frame = false;
+      ++evidence.geometry_invalidations;
+      for (const auto& release : pointer_controller.CancelCapture()) {
+        if (client->SendPointerEvent(release)) { ++evidence.pointer_cef_events; ++evidence.input_cef_events; }
+      }
       target_columns = terminal_session->geometry().columns;
       target_rows = terminal_session->geometry().rows;
       const auto next_transform =
@@ -1531,8 +1557,8 @@ int BrowserProcessMain(Options options, const CefMainArgs& main_args,
         scheduler.RequestRefresh();
       }
       ForwardInput(events, client,
-                   terminal_geometry_usable ? viewport_snapshot
-                                             : asciiomium::geometry::ViewportSnapshot{},
+                   [&]() { return terminal_geometry_usable ? viewport_state.Snapshot()
+                               : asciiomium::geometry::ViewportSnapshot{}; },
                    options, &evidence, &commands, &pointer_controller, &command_changed,
                    show_status, &quit_requested, host_command);
     };
@@ -2030,7 +2056,8 @@ int BrowserProcessMain(Options options, const CefMainArgs& main_args,
               << ", suppressed paints=" << evidence.callback_status.suppressed_paints << '\n';
   }
 
-  if (!have_terminal_frame && result == 0) {
+  evidence.final_frame_matches_configuration = have_terminal_frame;
+  if (!have_terminal_frame && scheduler.stats().rendered_frames == 0 && result == 0) {
     std::cerr << "No terminal frame was produced\n";
     result = 8;
   }

@@ -113,6 +113,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             body = (ROOT / "fixtures/runtime/storage.html").read_bytes()
         elif path == "/policies":
             body = (ROOT / "fixtures/runtime/policies.html").read_bytes()
+        elif path in ("/interaction.html", "/interaction-frame.html"):
+            body = (ROOT / "fixtures/runtime" / path[1:]).read_bytes()
         elif path == "/download-page":
             body = b'''<!doctype html><title>INITIAL:download</title>
 <style>body{margin:0;background:#123;color:white}a{display:block;position:absolute;left:10px;top:10px;width:200px;height:50px;background:#cef;color:#123}</style>
@@ -167,6 +169,7 @@ def main() -> None:
     results = []
     source, source_tree = None, None
     binary = {"sha256": None, "identity": None}
+    interaction_fixtures = {}
     suite_state, suite_error = "running", None
     def save():
         server_state = http.snapshot() if http is not None else {"held_responses": {}, "http_requests": {}}
@@ -174,6 +177,7 @@ def main() -> None:
             "source_tree": source_tree, "binary": binary, "state": suite_state, "error": suite_error,
             "qualification": "automated-real-CEF-loopback", "physical_windows_terminal": False,
             "lifecycle_cycles_requested": args.lifecycle_cycles,
+            "interaction_fixture_sha256": interaction_fixtures,
             **server_state, "results": results}, indent=2) + "\n", encoding="utf-8")
 
     def verify_identity(identity):
@@ -214,6 +218,30 @@ def main() -> None:
                                                    "idle", "error_text_empty", "failed_url_empty"))
                     assert nav["http_status"] == 200 and nav["error_code"] == 0
                     assert http.snapshot()["http_requests"].get("/recovered", 0) == 1, "expected exactly one recovery request"
+                if scenario == "interaction":
+                    evidence = record["probe"]["interaction"]
+                    assert all(evidence[key] for key in (
+                        "ready", "outside_release", "capture_cancelled", "double_click_selection",
+                        "focused_frame_selection", "focused_frame_typing", "focused_frame_undo",
+                        "focused_frame_redo", "input_rejected_after_close")), "native interaction gate incomplete"
+                    assert evidence["mappings_verified"] == 4 and len(evidence["mappings"]) == 4
+                    expected_geometry = ((80, 40, 0.5), (81, 23, 0.61), (103, 37, 0.37), (127, 43, 0.73))
+                    previous_generation = 0
+                    for observed, expected in zip(evidence["mappings"], expected_geometry):
+                        assert (observed["columns"], observed["rows"], observed["cell_aspect"]) == expected
+                        assert observed["matched"] and observed["expected_x"] == observed["observed_x"]
+                        assert observed["expected_y"] == observed["observed_y"]
+                        assert observed["geometry_generation"] > previous_generation
+                        previous_generation = observed["geometry_generation"]
+                    assert evidence["repeated_navigation_cycles"] == 3 and record["probe"]["verified_page_transitions"] == 7
+                    assert evidence["pointer_events"] > 12 and evidence["keyboard_events"] == 1
+                    assert evidence["source_generation_after"] > evidence["source_generation_before"] > 0
+                    edited = evidence["editing_observed"]
+                    assert edited["dc"] == 1 and edited["s"] == 1 and edited["fs"] == 1 and edited["fv"] == 2
+                    assert edited["fi"] == edited["ft"] == 3 and edited["fu"] == edited["fd"] == 1
+                    assert edited["ut"] == 0 and evidence["last_observed"]["fv"] == 1
+                    assert http.snapshot()["http_requests"].get("/interaction.html", 0) == 4
+                    assert http.snapshot()["http_requests"].get("/interaction-frame.html", 0) == 4
                 if scenario.startswith("lifecycle-"):
                     assert record["probe"]["probe_stage"] == "complete" and record["probe"]["phase_reached"]
                     assert record["probe"]["lifecycle_phase"] == scenario.removeprefix("lifecycle-")
@@ -237,6 +265,10 @@ def main() -> None:
     try:
         save()
         reports.mkdir(exist_ok=True)
+        interaction_fixtures.update({
+            name: file_sha256(ROOT / "fixtures/runtime" / name)
+            for name in ("interaction.html", "interaction-frame.html")
+        })
         source = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
         source_tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=ROOT, text=True).strip()
         binary["sha256"] = file_sha256(exe)
@@ -323,6 +355,7 @@ def main() -> None:
                     save()
             run("after-ownership-release", "storage-read", ["--profile", a])
             run("navigation-history-reload-stop-recovery", "navigation", ["--private"])
+            run("native-interaction-coordinate-capture-editing", "interaction", ["--private"])
             policy = run("popup-permission-denial", "policies", ["--private"])
             probe = policy["probe"]
             assert all(probe[key] for key in ("policy_hover_observed", "policy_press_observed", "policy_click_observed")), "policy trusted gesture incomplete"
