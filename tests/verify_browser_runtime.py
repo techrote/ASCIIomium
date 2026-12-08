@@ -217,6 +217,12 @@ def main() -> None:
                     assert all(nav[key] for key in ("title_matches", "address_matches", "load_complete",
                                                    "idle", "error_text_empty", "failed_url_empty"))
                     assert nav["http_status"] == 200 and nav["error_code"] == 0
+                    if nav["used_visible_entry"]:
+                        assert nav["raw_load_end_status"] == 0 and nav["visible_entry_status"] == 200
+                        assert nav["visible_entry_valid"] and nav["visible_entry_matches_main_frame"]
+                    else:
+                        assert nav["raw_load_end_status"] == 200
+
                     assert http.snapshot()["http_requests"].get("/recovered", 0) == 1, "expected exactly one recovery request"
                 if scenario == "interaction":
                     evidence = record["probe"]["interaction"]

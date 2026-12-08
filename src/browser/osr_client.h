@@ -13,6 +13,7 @@
 #include "browser/source_frame.h"
 #include "browser/browser_commands.h"
 #include "browser/callback_state.h"
+#include "browser/navigation_status.h"
 #include "include/cef_client.h"
 #include "include/cef_dialog_handler.h"
 #include "include/cef_display_handler.h"
@@ -223,6 +224,7 @@ class OsrClient final : public CefClient,
   [[nodiscard]] int http_status_code() const noexcept {
     return http_status_code_.load(std::memory_order_acquire);
   }
+  [[nodiscard]] NavigationHttpStatus http_status_evidence() const;
   [[nodiscard]] std::string load_error_text() const;
   [[nodiscard]] std::string failed_url() const;
   [[nodiscard]] bool callback_failed() const noexcept {
@@ -238,6 +240,7 @@ class OsrClient final : public CefClient,
 
  private:
   void ResetMainNavigationState();
+  void RefreshNavigationHttpStatus(CefRefPtr<CefBrowser> browser);
   std::vector<DirtyRect> ConvertDirtyRects(const RectList& rects,
                                          int width, int height) const;
 
@@ -251,6 +254,7 @@ class OsrClient final : public CefClient,
   std::atomic_int load_error_code_{0};
   std::atomic_int http_status_code_{0};
   mutable std::mutex load_error_mutex_;
+  NavigationHttpStatus http_status_evidence_;
   std::string load_error_text_;
   std::string failed_url_;
   mutable std::mutex display_mutex_;

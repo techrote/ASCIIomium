@@ -91,6 +91,7 @@ struct Options : asciiomium::app::RenderSettings {
   std::filesystem::path evidence_svg;
   std::filesystem::path cells_output;
   std::filesystem::path vt_output;
+  std::filesystem::path vt_transcript;
 };
 
 struct LiveEvidence {
@@ -167,6 +168,7 @@ struct LiveEvidence {
   std::uint64_t input_generation_after = 0;
   std::size_t last_vt_bytes = 0;
   std::uint64_t total_vt_bytes = 0;
+  std::uint64_t vt_transcript_frames = 0;
   std::uint64_t empty_payload_frames = 0;
   std::uint64_t full_reconstructions = 0;
   std::uint64_t changed_cells = 0;
@@ -276,6 +278,7 @@ void PrintUsage() {
       << "  --pacing POLICY         completion|deadline (default completion)\n"
       << "  --quality N             adaptive candidate budget 0..2 (default 1)\n"
       << "  --glyph MODE            halfblock|quadrant|braille|atlas (default halfblock)\n"
+      << "                          adaptive-ui|adaptive-detail|adaptive-motion\n"
       << "                          adaptive-ui|adaptive-detail|adaptive-motion (versioned opt-in)\n"
       << "  --incremental           reuse unchanged composited-source cells (opt-in)\n"
       << "  --verify-incremental    compare each incremental frame to full reference (adds work)\n"
@@ -301,6 +304,7 @@ void PrintUsage() {
       << "  --evidence-svg FILE     write ideal logical glyph coverage as SVG\n"
       << "  --cells-output FILE     export exact cells and coverage for independent replay\n"
       << "  --vt-output FILE        write the final full-frame VT payload verbatim\n"
+      << "  --vt-transcript FILE    headless per-frame replay evidence, up to 2000 frames (adds work)\n"
       << "  --input-debug           log raw/decoded/CEF keyboard and pointer events\n"
       << "  --input-script TEXT     inject UTF-8 bytes through the parser (CI/test aid)\n"
       << "  --input-hex HEX         inject raw bytes as hexadecimal (CI/test aid)\n"
@@ -462,6 +466,8 @@ bool ParseArgs(int argc, char** argv, Options* options) {
       if (!take_path(&options->evidence_svg)) return false;
     } else if (arg == "--cells-output") {
       if (!take_path(&options->cells_output)) return false;
+    } else if (arg == "--vt-transcript") {
+      if (!take_path(&options->vt_transcript)) return false;
     } else if (arg == "--vt-output") {
       if (!take_path(&options->vt_output)) return false;
     } else if (arg == "--input-script") {
@@ -507,6 +513,7 @@ bool ParseArgs(int argc, char** argv, Options* options) {
   // wall-time bound for unattended delta runs even when --max-frames is set.
   if (!options->terminal_output && options->differential_output &&
       options->duration_ms == 0) return false;
+  if (!options->vt_transcript.empty() && (options->terminal_output || options->duration_ms == 0)) return false;
   if (!options->input_script.empty() && !options->input_hex.empty()) {
     return false;
   }
@@ -699,6 +706,38 @@ void WriteTerminalFrameSvg(const std::filesystem::path& path,
     }
   }
   out << "</svg>\n";
+}
+
+
+void WriteVtTranscriptFrame(std::ostream& out, std::uint64_t sequence,
+    const asciiomium::render::TerminalFrame& frame,
+    const asciiomium::render::TerminalFrame* previous, bool reconstructing,
+    std::string_view payload, std::uint64_t source_generation,
+    std::uint64_t geometry_generation) {
+  if (sequence >= 2000) throw std::runtime_error("VT transcript exceeded its explicit 2000-frame bound");
+  const auto full = std::string(asciiomium::terminal::kResetSgr) +
+      asciiomium::terminal::kClearScreen + asciiomium::terminal::SerializeFullFrame(frame).bytes;
+  const auto reference = asciiomium::terminal::SerializeDifferentialFrame(frame,
+      asciiomium::terminal::PlanDifferentialFrame(previous, frame, reconstructing));
+  out << "{\"sequence\":" << sequence << ",\"columns\":" << frame.columns()
+      << ",\"rows\":" << frame.rows() << ",\"physical_columns\":" << frame.columns()
+      << ",\"physical_rows\":" << frame.rows() << ",\"source_generation\":" << source_generation
+      << ",\"geometry_generation\":" << geometry_generation << ",\"force_full\":"
+      << (reconstructing ? "true" : "false") << ",\"full_vt_hex\":\""
+      << asciiomium::browser::Utf8Hex(full) << "\",\"selected_vt_hex\":\""
+      << asciiomium::browser::Utf8Hex(payload) << "\",\"reference_delta_vt_hex\":\""
+      << asciiomium::browser::Utf8Hex(reference.bytes) << "\",\"cells\":[";
+  bool first = true;
+  for (const auto& c : frame.cells()) {
+    if (!first) out << ','; first = false;
+    out << '[' << static_cast<std::uint32_t>(c.glyph)
+        << ',' << unsigned(c.foreground.rgb.r) << ',' << unsigned(c.foreground.rgb.g) << ',' << unsigned(c.foreground.rgb.b)
+        << ',' << unsigned(c.background.rgb.r) << ',' << unsigned(c.background.rgb.g) << ',' << unsigned(c.background.rgb.b)
+        << ',' << (c.foreground.is_indexed() ? int(c.foreground.index) : -1)
+        << ',' << (c.background.is_indexed() ? int(c.background.index) : -1) << ']';
+  }
+  out << "]}\n";
+  if (!out) throw std::runtime_error("Failed to write complete VT transcript frame");
 }
 
 std::string TimingJson(const asciiomium::runtime::TimingSeries& timing) {
@@ -1059,6 +1098,8 @@ void WriteReport(const std::filesystem::path& path,
       << ",\"composition_copies_avoided\":" << evidence.composition_copies_avoided
       << ",\"geometry_invalidations\":" << evidence.geometry_invalidations
       << ",\"final_frame_matches_configuration\":" << (evidence.final_frame_matches_configuration ? "true" : "false")
+      << ",\"vt_transcript_frames\":" << evidence.vt_transcript_frames
+      << ",\"diagnostic_transcript_overhead\":" << (!options.vt_transcript.empty() ? "true" : "false")
       << ",\"last_vt_bytes\":" << evidence.last_vt_bytes
       << ",\"terminal_output\":"
       << (options.terminal_output ? "true" : "false")
@@ -1339,6 +1380,7 @@ int BrowserProcessMain(Options options, const CefMainArgs& main_args,
   std::unique_ptr<asciiomium::terminal::TerminalSession> terminal_session;
   asciiomium::render::TerminalFrame last_terminal_frame;
   bool have_terminal_frame = false;
+  std::ofstream vt_transcript;
   bool force_full_repaint = true;
   bool terminal_geometry_usable = true;
   asciiomium::input::VtInputParser input_parser;
@@ -1402,6 +1444,11 @@ int BrowserProcessMain(Options options, const CefMainArgs& main_args,
   asciiomium::runtime::ProcessSnapshot process_start;
 
   try {
+    if (!options.vt_transcript.empty()) {
+      vt_transcript.open(options.vt_transcript, std::ios::binary);
+      if (!vt_transcript) throw std::runtime_error("Unable to open VT transcript");
+      vt_transcript << "{\"schema\":\"asciiomium-live-vt-v1\",\"source\":\"immutable-live-cef-cells\",\"diagnostic_overhead\":true}\n";
+    }
     if (options.terminal_output) {
       asciiomium::terminal::TerminalSessionOptions terminal_options;
       terminal_options.use_alternate_screen = true;
@@ -1955,8 +2002,20 @@ int BrowserProcessMain(Options options, const CefMainArgs& main_args,
         previous_frame_started = frame_started;
       }
       if (!payload.empty()) scheduler.MarkEmitted();
+      if (vt_transcript.is_open()) {
+        WriteVtTranscriptFrame(vt_transcript, evidence.vt_transcript_frames, terminal_frame,
+            have_terminal_frame ? &last_terminal_frame : nullptr, reconstructing, payload,
+            presentation.presentation_generation, viewport_snapshot.generation);
+        ++evidence.vt_transcript_frames;
+      }
       last_terminal_frame = std::move(terminal_frame);
       have_terminal_frame = true;
+    }
+    if (vt_transcript.is_open()) {
+      vt_transcript << "{\"complete_frames\":" << evidence.vt_transcript_frames << "}\n";
+      vt_transcript.flush();
+      if (!vt_transcript) throw std::runtime_error("Failed to finish VT transcript");
+      vt_transcript.close();
     }
 
   } catch (const std::exception& error) {

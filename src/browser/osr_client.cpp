@@ -11,6 +11,7 @@
 #include "browser/fixture_observation.h"
 #include "include/cef_browser.h"
 #include "include/cef_frame.h"
+#include "include/cef_navigation_entry.h"
 
 namespace asciiomium::browser {
 namespace {
@@ -116,6 +117,7 @@ void OsrClient::ResetMainNavigationState() {
     std::lock_guard lock(load_error_mutex_);
     load_error_text_.clear();
     failed_url_.clear();
+    http_status_evidence_ = {};
   }
   find_query_.clear();
   std::lock_guard lock(display_mutex_);
@@ -137,11 +139,58 @@ void OsrClient::OnLoadStart(CefRefPtr<CefBrowser>,
 void OsrClient::OnLoadEnd(CefRefPtr<CefBrowser>,
                           CefRefPtr<CefFrame> frame,
                           int http_status_code) {
-  if (!frame->IsMain()) {
-    return;
+  if (!frame || !frame->IsMain()) return;
+  callback_state_->Diagnostic([&] {
+    {
+      std::lock_guard lock(load_error_mutex_);
+      http_status_evidence_ = {};
+      http_status_evidence_.on_load_end = http_status_code;
+      http_status_evidence_.load_complete = true;
+      http_status_evidence_.load_error = load_error_code();
+    }
+    http_status_code_.store(http_status_code, std::memory_order_release);
+    load_complete_.store(true, std::memory_order_release);
+  });
+}
+
+NavigationHttpStatus OsrClient::http_status_evidence() const {
+  std::lock_guard lock(load_error_mutex_);
+  return http_status_evidence_;
+}
+
+void OsrClient::RefreshNavigationHttpStatus(CefRefPtr<CefBrowser> browser) {
+  // UI thread, only after OnLoadingStateChange(false). CEF's OnLoadEnd status
+  // comes from RenderFrameHost::GetLastResponseHead and can legitimately be 0.
+  // The visible navigation entry has Chromium's actual response status. Read
+  // it immediately, bind it to the completed main frame, and retain scalars.
+  auto observed = http_status_evidence();
+  observed.visible_entry = 0;
+  observed.entry_valid = false;
+  observed.entry_matches_main_frame = false;
+  observed.load_complete = load_complete();
+  observed.idle = true;
+  observed.load_error = load_error_code();
+  if (!closing_ && !closed() && browser && observed.load_complete &&
+      observed.load_error == 0) {
+    const auto frame = browser->GetMainFrame();
+    const auto entry = browser->GetHost()->GetVisibleNavigationEntry();
+    if (frame && frame->IsMain() && entry && entry->IsValid()) {
+      observed.entry_valid = true;
+      observed.visible_entry = entry->GetHttpStatusCode();
+      const auto entry_url = entry->GetURL();
+      const auto frame_url = frame->GetURL();
+      observed.entry_matches_main_frame =
+          !entry_url.empty() && entry_url.length() <= 8192 &&
+          frame_url.length() <= 8192 &&
+          Utf16View(entry_url) == Utf16View(frame_url);
+    }
   }
-  http_status_code_.store(http_status_code, std::memory_order_release);
-  load_complete_.store(true, std::memory_order_release);
+  const int effective = ResolveNavigationHttpStatus(observed);
+  {
+    std::lock_guard lock(load_error_mutex_);
+    http_status_evidence_ = observed;
+  }
+  http_status_code_.store(effective, std::memory_order_release);
 }
 
 void OsrClient::OnLoadError(CefRefPtr<CefBrowser>,
@@ -492,15 +541,16 @@ void OsrClient::OnFindResult(CefRefPtr<CefBrowser> browser, int identifier,
   });
 }
 
-void OsrClient::OnLoadingStateChange(CefRefPtr<CefBrowser>, bool loading,
+void OsrClient::OnLoadingStateChange(CefRefPtr<CefBrowser> browser, bool loading,
                                     bool back, bool forward) {
-  {
+  callback_state_->Diagnostic([&] {
+    if (!loading) RefreshNavigationHttpStatus(browser);
     std::lock_guard lock(display_mutex_);
     status_.loading = loading;
     status_.can_go_back = back;
     status_.can_go_forward = forward;
     ++status_.revision;
-  }
+  });
 }
 
 void OsrClient::OnAddressChange(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame,

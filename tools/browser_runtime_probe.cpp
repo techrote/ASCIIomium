@@ -225,6 +225,7 @@ int Probe(int argc, char** argv, const CefMainArgs& main_args, CefRefPtr<CefApp>
   bool recovery_error_text_empty = false, recovery_failed_url_empty = false;
   int recovery_previous_error = 0, recovery_http_status = 0, recovery_error_code = 0;
   std::uint64_t recovery_observations = 0;
+  NavigationHttpStatus recovery_http_evidence;
   TrustedGesture download_gesture, policy_gesture;
   std::array<std::string, 4> policy_results{"not-run", "not-run", "not-run", "not-run"};
   std::string creative_result = "not-run";
@@ -334,6 +335,7 @@ int Probe(int argc, char** argv, const CefMainArgs& main_args, CefRefPtr<CefApp>
         recovery_load_complete = client->load_complete();
         recovery_idle = !state.loading;
         recovery_http_status = client->http_status_code();
+        recovery_http_evidence = client->http_status_evidence();
         recovery_error_code = client->load_error_code();
         recovery_error_text_empty = client->load_error_text().empty();
         recovery_failed_url_empty = client->failed_url().empty();
@@ -513,6 +515,11 @@ int Probe(int argc, char** argv, const CefMainArgs& main_args, CefRefPtr<CefApp>
         << ",\"load_complete\":" << (recovery_load_complete ? "true" : "false")
         << ",\"idle\":" << (recovery_idle ? "true" : "false")
         << ",\"http_status\":" << recovery_http_status
+        << ",\"raw_load_end_status\":" << recovery_http_evidence.on_load_end
+        << ",\"visible_entry_status\":" << recovery_http_evidence.visible_entry
+        << ",\"visible_entry_valid\":" << (recovery_http_evidence.entry_valid ? "true" : "false")
+        << ",\"visible_entry_matches_main_frame\":" << (recovery_http_evidence.entry_matches_main_frame ? "true" : "false")
+        << ",\"used_visible_entry\":" << (UsesVisibleNavigationEntry(recovery_http_evidence) ? "true" : "false")
         << ",\"error_code\":" << recovery_error_code
         << ",\"error_text_empty\":" << (recovery_error_text_empty ? "true" : "false")
         << ",\"failed_url_empty\":" << (recovery_failed_url_empty ? "true" : "false") << "}";
