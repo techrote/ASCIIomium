@@ -48,8 +48,12 @@ int main() {
     Require(!BrowserCommands::Parse("open javascript:alert(1)").error.empty(), "bad open explained");
     Require(!BrowserCommands::Parse("wat").error.empty(), "unknown command explained");
     for (const auto* text : {"help", "find-next", "find-prev", "find-clear",
-                             "zoom-in", "zoom-out", "zoom-reset", "copy", "cut", "paste", "select-all"})
+                             "zoom-in", "zoom-out", "zoom-reset", "copy", "cut", "paste", "select-all", "undo", "redo", "render", "perf"})
       Require(BrowserCommands::Parse(text).action != BrowserAction::None, "new browser command missing");
+    Require(BrowserCommands::Parse("render glyph ui").action == BrowserAction::RenderSettings &&
+            BrowserCommands::Parse("render glyph ui").argument == "glyph ui", "render settings remain host-owned");
+    Require(BrowserCommands::Parse("perf").action == BrowserAction::Diagnostics, "perf remains host-owned");
+    Require(!BrowserCommands::Parse("render glyph\nui").error.empty(), "render setting controls rejected");
     Require(BrowserCommands::Parse("find  Solid surfaces ").argument == "Solid surfaces", "find query trimmed");
     Require(!BrowserCommands::Parse("find").error.empty(), "empty find rejected");
     Require(!BrowserCommands::Parse("find " + std::string(513, 'x')).error.empty(), "oversized find rejected");
@@ -60,6 +64,51 @@ int main() {
     Require(!commands.active(), "find submit dismisses command row");
     Require(feed("\x1b\x0f") && feed("zoom-in") && feed("\r") &&
             command.action == BrowserAction::ZoomIn, "zoom command via real VT");
+    feed("\x1b\x0f");
+    feed("find abc");
+    feed("\x1b[D");
+    feed("\xc3\xa9");
+    Require(commands.text() == "find ab\xc3\xa9" "c" && commands.cursor_byte() == 9,
+            "UTF-8 inserts at the selected scalar boundary");
+    Require(commands.DisplayText(40) == "find ab?|c", "command display uses one safe cell per Unicode scalar");
+    feed("\x1b[D"); feed("\x1b[3~");
+    Require(commands.text() == "find abc" && commands.cursor_byte() == 7,
+            "Delete removes the whole next Unicode scalar");
+    feed("\x1b[H"); feed("\x1b[3~");
+    Require(commands.text() == "ind abc", "Home and Delete edit at the beginning");
+    feed("f"); feed("\x1b[F"); feed("\x17");
+    Require(commands.text() == "find " && commands.cursor_byte() == 5,
+            "Ctrl+W removes the previous word in command mode");
+    feed("target"); feed("\r");
+    Require(command.action == BrowserAction::Find && command.argument == "target", "edited command reaches parser intact");
+    feed("\x1b\x0f"); feed("unsubmitted"); feed("\x1b[A");
+    Require(commands.text() == "find target", "Up recalls the last successful command");
+    feed("\x1b[B");
+    Require(commands.text() == "unsubmitted", "Down restores the current unsent draft");
+    feed("\x15");
+    Require(commands.text().empty() && commands.cursor_byte() == 0, "Ctrl+U clears before command cursor");
+    feed("find \xf0\x9f\x98\x80 tail");
+    for (std::size_t width = 1; width < 16; ++width) {
+      const auto visible = commands.DisplayText(width);
+      Require(visible.size() <= width && visible.find('|') != std::string::npos,
+              "narrow command view preserves a visible cursor");
+      for (const unsigned char ch : visible)
+        Require(ch >= 0x20 && ch < 0x7f, "command overlay emits safe single-width cells");
+    }
+    Require(commands.DisplayText(0).empty(), "zero-width command display is empty");
+    feed("\x01"); feed("\x0b");
+    Require(commands.text().empty(), "Ctrl+A and Ctrl+K edit only the command line");
+    Require(parser.Feed("\x1b").empty(), "lone Escape waits for disambiguation");
+    for (const auto& event : parser.FlushPending()) commands.Handle(event.event, &command);
+    Require(!commands.active() && commands.text().empty(), "Escape cancels without saving unfinished command");
+    Require(!feed("\x01"), "Ctrl+A returns to page after command cancellation");
+    for (int i = 0; i < 24; ++i) {
+      feed("\x1b\x0f"); feed("find term-" + std::to_string(i)); feed("\r");
+    }
+    feed("\x1b\x0f");
+    for (int i = 0; i < 30; ++i) feed("\x1b[A");
+    Require(commands.text() == "find term-8", "session history retains only the most recent 16 commands");
+    feed("\x1b\x0f");
     feed("\x1b\x0f");
     feed("\xc3\xa9");
     feed("\x7f");
