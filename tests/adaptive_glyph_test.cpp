@@ -3,6 +3,8 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <iomanip>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -15,6 +17,8 @@ using asciiomium::geometry::ViewportTransform;
 unsigned checks = 0;
 std::uint64_t equality_frames = 0;
 unsigned legacy_jitter_switches = 0, adaptive_jitter_switches = 0;
+std::uint64_t structured_noise_reference_equalities = 0;
+std::string structured_noise_diagnostics;
 
 void Expect(bool condition, const std::string& message) {
   ++checks;
@@ -276,6 +280,121 @@ void TestJitterAndNoHistory() {
   Expect(atlas.Fit(pixels, colors, AdaptiveStyle::Ui) == before, "intervening motion cannot smear or alter later source identity");
 }
 
+
+void TestStructuredNoiseAndScrolling() {
+  const auto atlas = TestAtlas();
+  ModeQuantizer colors(ColorMode::TrueColor);
+  const auto transform = ViewportTransform::Create({1, 1, 0, 4, 8, 0.5, FitMode::Stretch});
+  constexpr std::array<const char*, 4> names{
+      "thin-stroke-noise", "low-contrast-weave-noise", "balanced-diagonal-noise",
+      "scrolling-thin-stroke-noise"};
+  constexpr std::array<GlyphMode, 3> modes{
+      GlyphMode::AdaptiveUi, GlyphMode::AdaptiveDetail, GlyphMode::AdaptiveMotion};
+  constexpr unsigned frames = 64;
+  const auto slash = Painted(*atlas.Find(U'/'));
+  std::ostringstream diagnostics;
+  diagnostics << "{\"calibration\":\"synthetic-unit-masks-not-installed-font\","
+              << "\"sampling\":\"same-4x8-nearest-lattice-quality2\","
+              << "\"purpose\":\"switch-counts-retain-negative-cases-no-universal-jitter-claim\",\"cases\":[";
+  bool comma = false;
+  for (unsigned fixture = 0; fixture < names.size(); ++fixture) {
+    for (const auto mode : modes) {
+      const auto style = AdaptiveStyleForMode(mode);
+      const auto budget = AdaptiveBudget(style, 2);
+      RenderConfig config;
+      config.filter = SamplingFilter::Nearest; config.quantizer = &colors;
+      config.adaptive_atlas = &atlas; config.adaptive_quality = 2;
+      IncrementalGlyphRenderer cache;
+      TerminalCell previous{};
+      std::array<Rgb8, kAtlasSamples> previous_source{};
+      std::uint32_t random = 0x19d64c2bu + fixture * 101u;
+      std::uint64_t source_fingerprint = 14695981039346656037ull;
+      std::uint64_t glyph_switches = 0, colour_switches = 0, cell_switches = 0;
+      std::uint64_t source_delta_squared = 0, error = 0, candidates = 0, scored = 0;
+      std::uint64_t blocks = 0, braille = 0, printable = 0;
+      unsigned maximum_candidates = 0, flat_early_outs = 0;
+      std::array<unsigned, 5> families{};
+      for (unsigned frame = 0; frame < frames; ++frame) {
+        std::array<Rgb8, kAtlasSamples> samples{};
+        for (unsigned y = 0; y < 8; ++y) for (unsigned x = 0; x < 4; ++x) {
+          const auto index = static_cast<std::size_t>(y * 4 + x);
+          Rgb8 value{};
+          if (fixture == 0) value = slash[index];
+          else if (fixture == 1) {
+            const auto v = static_cast<std::uint8_t>(((x + y) & 1u) ? 123u : 133u);
+            value = {v, v, v};
+          } else if (fixture == 2) {
+            value = x >= y / 2 ? Rgb8{245, 210, 165} : Rgb8{12, 35, 68};
+          } else {
+            // A whole source row advances every third frame; no previous cell
+            // output contributes to the shifted stroke or the noise.
+            value = slash[static_cast<std::size_t>(((y + frame / 3) % 8) * 4 + x)];
+          }
+          const auto perturb = [&](std::uint8_t channel) {
+            random = random * 1664525u + 1013904223u;
+            const int delta = static_cast<int>((random >> 24) % 3u) - 1;
+            return static_cast<std::uint8_t>(std::clamp(int(channel) + delta, 0, 255));
+          };
+          samples[index] = {perturb(value.r), perturb(value.g), perturb(value.b)};
+          for (const auto channel : {samples[index].r, samples[index].g, samples[index].b}) {
+            source_fingerprint ^= channel; source_fingerprint *= 1099511628211ull;
+          }
+          if (frame) {
+            const int r = int(samples[index].r) - previous_source[index].r;
+            const int g = int(samples[index].g) - previous_source[index].g;
+            const int b = int(samples[index].b) - previous_source[index].b;
+            source_delta_squared += static_cast<unsigned>(r*r + g*g + b*b);
+          }
+        }
+        AdaptiveFitStats stats;
+        const auto cell = atlas.Fit(samples, colors, style, 2, &stats);
+        const auto image = Image(samples);
+        const auto full = RenderGlyphs(image.view(), transform, mode, config);
+        Expect(full.at(0, 0) == cell, "structured-noise detached fit equals complete source rendering");
+        Expect(cache.Render(image.view(), transform, mode, config) == full,
+               "structured-noise and scrolling incremental/full equality");
+        Expect(cache.Render(image.view(), transform, mode, config) == full &&
+               cache.stats().reused_cells == 1, "structured-noise exact repeated-source reuse");
+        structured_noise_reference_equalities += 3;
+        Expect(stats.candidate_masks <= budget.total() &&
+               stats.block_candidates <= budget.blocks &&
+               stats.braille_candidates <= budget.braille &&
+               stats.printable_candidates <= budget.printable,
+               "structured-noise actual candidate counts obey family budgets");
+        candidates += stats.candidate_masks; scored += stats.scored_masks;
+        blocks += stats.block_candidates; braille += stats.braille_candidates;
+        printable += stats.printable_candidates;
+        maximum_candidates = std::max(maximum_candidates, stats.candidate_masks);
+        flat_early_outs += stats.flat_early_out;
+        ++families[static_cast<std::size_t>(AdaptiveFamily(cell.glyph))];
+        error += ReconstructionError(samples, cell, atlas);
+        if (frame) {
+          glyph_switches += cell.glyph != previous.glyph;
+          colour_switches += cell.foreground != previous.foreground || cell.background != previous.background;
+          cell_switches += cell != previous;
+        }
+        previous = cell; previous_source = samples;
+      }
+      if (comma) diagnostics << ',';
+      comma = true;
+      diagnostics << "{\"fixture\":\"" << names[fixture] << "\",\"encoder\":\"" << GlyphModeName(mode)
+                  << "\",\"frames\":" << frames << ",\"source_rgb_sequence_fnv1a64\":\""
+                  << std::hex << std::setw(16) << std::setfill('0') << source_fingerprint << std::dec
+                  << "\",\"glyph_switches\":" << glyph_switches << ",\"colour_switches\":" << colour_switches
+                  << ",\"cell_switches\":" << cell_switches << ",\"source_delta_squared\":" << source_delta_squared
+                  << ",\"reconstruction_error_squared\":" << error << ",\"evaluated_candidates\":" << candidates
+                  << ",\"scored_masks\":" << scored << ",\"maximum_candidates\":" << maximum_candidates
+                  << ",\"flat_early_outs\":" << flat_early_outs
+                  << ",\"candidate_families\":{\"block\":" << blocks << ",\"braille\":" << braille
+                  << ",\"printable\":" << printable << "},\"selected_families\":{\"unsupported\":" << families[0]
+                  << ",\"flat\":" << families[1] << ",\"block\":" << families[2]
+                  << ",\"braille\":" << families[3] << ",\"printable\":" << families[4] << "}}";
+    }
+  }
+  diagnostics << "]}";
+  structured_noise_diagnostics = diagnostics.str();
+}
+
 void TestIncrementalSourceChanges() {
   const auto atlas = TestAtlas();
   constexpr int width = 83, height = 71;
@@ -348,11 +467,14 @@ int main() {
     TestSaturatedEndpointFit();
     TestIndependentSourceCellMapping();
     TestJitterAndNoHistory();
+    TestStructuredNoiseAndScrolling();
     TestIncrementalSourceChanges();
     std::cout << "{\"suite\":\"adaptive-glyph-v1\",\"passed\":true,\"assertions\":" << checks
               << ",\"full_reference_equalities\":" << equality_frames
               << ",\"flat_jitter_legacy_glyph_switches\":" << legacy_jitter_switches
-              << ",\"flat_jitter_adaptive_glyph_switches\":" << adaptive_jitter_switches << "}\n";
+              << ",\"flat_jitter_adaptive_glyph_switches\":" << adaptive_jitter_switches
+              << ",\"structured_noise_reference_equalities\":" << structured_noise_reference_equalities
+              << ",\"structured_noise\":" << structured_noise_diagnostics << "}\n";
   } catch (const std::exception& error) {
     std::cerr << "adaptive glyph test failed after " << checks << " assertions: " << error.what() << '\n';
     return 1;

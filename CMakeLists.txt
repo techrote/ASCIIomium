@@ -287,7 +287,7 @@ target_compile_definitions(asciiomium_benchmark PRIVATE NOMINMAX WIN32_LEAN_AND_
 set_target_properties(asciiomium_benchmark PROPERTIES FOLDER "Tools")
 
 add_executable(asciiomium_cef_capture tools/cef_capture.cpp)
-target_link_libraries(asciiomium_cef_capture PRIVATE asciiomium_browser asciiomium_resources)
+target_link_libraries(asciiomium_cef_capture PRIVATE asciiomium_browser asciiomium_resources asciiomium_build_info)
 target_compile_features(asciiomium_cef_capture PRIVATE cxx_std_20)
 target_compile_definitions(asciiomium_cef_capture PRIVATE
   __STDC_CONSTANT_MACROS

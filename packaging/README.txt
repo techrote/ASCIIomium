@@ -94,7 +94,10 @@ Keep all reports, settings, profiles and captures outside the package inventory.
 CEF-LICENSE.txt and Chromium/third-party CEF-CREDITS.html are under licenses/.
 No ASCIIomium-owned license grant is asserted by this development package.
 Physical Windows Terminal acceptance, ten visible restorations and a 30-minute
-interactive soak remain separate owner gates. Procedure:
+interactive soak remain separate owner gates. The complete offline procedure is
+OWNER_ACCEPTANCE_003.md. Its evidence/renaissance003/ directory preserves the
+original failed navigation-recovery receipts; these remain failures and do not
+stand in for successful candidate qualification. Source procedure:
 https://github.com/techrote/ASCIIomium/blob/renaissance/terminal-browser-003/docs/OWNER_TERMINAL_ACCEPTANCE_003.md
 
 Repository and tracked limitations: https://github.com/techrote/ASCIIomium

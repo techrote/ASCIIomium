@@ -133,6 +133,8 @@ def json_lines(path):
 def verify_corpus(path):
     compact=reference=None;count=equalities=0;bytes_full=bytes_compact=bytes_reference=0
     header=None;footer=None
+    last_source_generation=last_geometry_generation=None
+    last_dimensions=None
     for record in json_lines(path):
         if header is None:
             if record.get("schema") not in ("asciiomium-vt-corpus-v1","asciiomium-live-vt-v1"):raise ValueError("corpus header schema")
@@ -144,6 +146,28 @@ def verify_corpus(path):
         if footer is not None:raise ValueError("record after transcript footer")
         if record.get("sequence")!=count:raise ValueError("noncontiguous corpus sequence")
         width,height=record["physical_columns"],record["physical_rows"]
+        live=header["schema"]=="asciiomium-live-vt-v1"
+        if live:
+            source_generation=record.get("source_generation")
+            geometry_generation=record.get("geometry_generation")
+            for label,value,previous in (
+                    ("source_generation",source_generation,last_source_generation),
+                    ("geometry_generation",geometry_generation,last_geometry_generation)):
+                if type(value) is not int or not 1<=value<=0xffffffffffffffff:
+                    raise ValueError("live "+label+" must be a positive uint64")
+                if previous is not None and value<previous:
+                    raise ValueError("live "+label+" regressed")
+            dimensions=tuple(record.get(key) for key in (
+                "columns","rows","physical_columns","physical_rows"))
+            if any(type(value) is not int or value<1 for value in dimensions):
+                raise ValueError("live dimensions must be positive integers")
+            force_full=record.get("force_full")
+            if type(force_full) is not bool:
+                raise ValueError("live force_full must be a boolean")
+            changed_geometry=(last_geometry_generation is None or
+                geometry_generation!=last_geometry_generation or dimensions!=last_dimensions)
+            if changed_geometry and not force_full:
+                raise ValueError("live initial frame or changed geometry requires full reconstruction")
         if compact is None or (width,height)!=(compact.columns,compact.rows):
             compact=Terminal(width,height);reference=Terminal(width,height)
         corruption=bytes.fromhex(record.get("corruption_vt_hex",""))
@@ -162,14 +186,22 @@ def verify_corpus(path):
         if compact.cells!=oracle.cells:raise ValueError("compact delta has stale cells outside viewport")
         assert_safe_end(compact);assert_safe_end(oracle)
         if "reference_delta_vt_hex" in record:assert_safe_end(reference)
+        if live:
+            last_source_generation=source_generation
+            last_geometry_generation=geometry_generation
+            last_dimensions=dimensions
         count+=1;equalities+=1
         bytes_full+=len(full_data);bytes_compact+=len(delta_data);bytes_reference+=len(reference_data)
     if not count:raise ValueError("empty VT corpus")
     if "frames" in header and header["frames"]!=count:raise ValueError("truncated or extended VT corpus")
     if header["schema"]=="asciiomium-live-vt-v1":
         if footer is None or footer.get("complete_frames")!=count:raise ValueError("incomplete live transcript")
-    return dict(frames=count,full_reference_equalities=equalities,full_bytes=bytes_full,
+    result=dict(frames=count,full_reference_equalities=equalities,full_bytes=bytes_full,
                 selected_bytes=bytes_compact,reference_delta_bytes=bytes_reference)
+    if header["schema"]=="asciiomium-live-vt-v1":
+        result.update(last_source_generation=last_source_generation,
+                      last_geometry_generation=last_geometry_generation)
+    return result
 
 def coverage(cp, mode, masks):
     if cp in masks:return masks[cp]

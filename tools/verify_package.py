@@ -15,8 +15,15 @@ import zipfile
 
 FIXTURE_FILES = {"common.css", "common.js", "index.html", "flat-ui.html", "colour-ramps.html",
                  "raster-imagery.html", "motion-scroll.html", "input-focus.html", "creative-lab.html", "creative-motion.webm", "render-lab.html", "interaction.html", "interaction-frame.html"}
+OWNER_FILES = {
+    "OWNER_ACCEPTANCE_003.md": "docs/OWNER_TERMINAL_ACCEPTANCE_003.md",
+    "evidence/renaissance003/2878d0e-runtime-suite.json":
+        "docs/evidence/renaissance003/2878d0e-runtime-suite.json",
+    "evidence/renaissance003/2878d0e-navigation-recovery.json":
+        "docs/evidence/renaissance003/2878d0e-navigation-recovery.json",
+}
 PACKAGE_FILES = {"asciiomium.exe", "asciiomium_live.exe", "browse.cmd", "README.txt",
-                 "PROVENANCE.json", "cef-lock.json", "verify_package.py"}
+                 "PROVENANCE.json", "cef-lock.json", "verify_package.py"} | set(OWNER_FILES)
 NOTICES = {"licenses/CEF-LICENSE.txt", "licenses/CEF-CREDITS.html"}
 
 

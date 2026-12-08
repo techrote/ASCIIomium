@@ -136,6 +136,43 @@ def main():
             cases += 1
         check(identities[0] == identities[1] == identities[2],
               "BMP orientation and PPM source parity: actual=" + json.dumps(identities))
+        # Exercise the orientation contract with odd, one-row and one-column
+        # shapes. Every source byte has an independent Python fingerprint, so
+        # a row inversion cannot hide behind a visually similar fitted cell.
+        for width, height in ((3, 5), (7, 3), (5, 1), (1, 7)):
+            varied_pixels = [((19 + 37*x + 11*y) % 256,
+                              (43 + 13*x + 29*y) % 256,
+                              (71 + 17*x + 31*y) % 256, 255)
+                             for y in range(height) for x in range(width)]
+            expected = rgba_fingerprint(varied_pixels)
+            pair = []
+            for kind in ("top", "bottom", "ppm"):
+                name = f"orientation-{width}x{height}-{kind}"
+                source = root / (name + (".ppm" if kind == "ppm" else ".bmp"))
+                if kind == "ppm":
+                    source.write_text(f"P3\n{width} {height}\n255\n" +
+                                      "\n".join(f"{r} {g} {b}" for r, g, b, _ in varied_pixels) +
+                                      "\n", encoding="ascii")
+                else:
+                    source.write_bytes(bmp(varied_pixels, width, height, kind == "top"))
+                cell_path, svg_path = root / (name + ".json"), root / (name + ".svg")
+                report = invoke(probe, "--input", source, "--glyph", "adaptive-detail",
+                                "--columns", "2", "--rows", "2", "--filter", "nearest",
+                                "--fit", "stretch", "--colors", "true", "--samples", "1",
+                                "--warmup", "0", "--cells", cell_path, "--evidence-svg", svg_path)
+                cells = json.loads(cell_path.read_text())
+                (root / (name + "-report.json")).write_text(json.dumps(report, indent=2) + "\n",
+                                                            encoding="utf-8")
+                check((report["source_width"], report["source_height"]) == (width, height),
+                      name + ": decoded source dimensions")
+                check(report["rgba_fnv1a64"] == expected,
+                      f"{name}: RGBA {report['rgba_fnv1a64']} != independent expected {expected}")
+                check(reconstruction(cells) == svg_pixels(svg_path, 2, 2),
+                      name + ": independently reconstructed full cell lattice")
+                pair.append((report["rgba_fnv1a64"], cells["cells"]))
+                cases += 1
+            check(pair[0] == pair[1] == pair[2],
+                  f"{width}x{height}: orientation/source parity actual=" + json.dumps(pair))
         for mode in ("halfblock", "quadrant", "braille", "adaptive-ui", "adaptive-motion"):
             report = invoke(probe, "--input", top, *common, "--glyph", mode, "--incremental")
             check(report["reused_cells"] == 4 and report["sampled_cells"] == 0, "warmed frozen-source full reuse")
@@ -177,7 +214,8 @@ def main():
         original = bytearray(top.read_bytes())
         invalid_bmps = [bytes(original[:20]), bytes(original) + b"extra"]
         for offset, fmt, value in ((2, "<I", 0), (10, "<I", 0), (14, "<I", 124),
-                                   (18, "<i", -4), (22, "<i", -2147483648), (26, "<H", 2),
+                                   (18, "<i", -4), (18, "<i", 0), (22, "<i", -2147483648),
+                                   (22, "<i", 0), (22, "<i", -16385), (22, "<i", 16385), (26, "<H", 2),
                                    (28, "<H", 24), (30, "<I", 3), (34, "<I", 1)):
             changed = bytearray(original); struct.pack_into(fmt, changed, offset, value)
             invalid_bmps.append(bytes(changed))
@@ -192,7 +230,7 @@ def main():
             invoke(probe, "--input", top, *common, option, value, succeed=False)
             cases += 1
         print(json.dumps({"schema": "asciiomium-adaptive-native-probe-test-v1", "passed": True,
-                          "cases": cases, "independent_reconstructions": 4,
+                          "cases": cases, "independent_reconstructions": 16,
                           "source_fixture_sha256": hashlib.sha256(top.read_bytes()).hexdigest(),
                           "synthetic_mask_sha256": hashlib.sha256(atlas.read_bytes()).hexdigest()}))
 

@@ -1,6 +1,5 @@
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -149,12 +148,17 @@ ImageBuffer LoadBmp32(const std::filesystem::path& path) {
   if (!input || U16(bytes, 0) != 0x4d42 || U32(bytes, 14) != 40 ||
       U16(bytes, 26) != 1 || U16(bytes, 28) != 32 || U32(bytes, 30) != 0)
     throw std::runtime_error("probe accepts only BITMAPINFOHEADER, 32-bit uncompressed BGRA BMP");
-  const auto signed_width = std::bit_cast<std::int32_t>(U32(bytes, 18));
-  const auto signed_height = std::bit_cast<std::int32_t>(U32(bytes, 22));
-  if (signed_width < 1 || signed_width > 16384 || signed_height == 0 ||
-      signed_height < -16384 || signed_height > 16384) throw std::runtime_error("unsafe BMP dimensions");
-  const int width = signed_width;
-  const int height = signed_height < 0 ? -signed_height : signed_height;
+  // BMP dimensions are little-endian two's-complement fields. Decode the
+  // sign bit and magnitude as unsigned wire data, and retain orientation
+  // independently of the normalized positive allocation height.
+  const std::uint32_t width_field = U32(bytes, 18);
+  const std::uint32_t height_field = U32(bytes, 22);
+  const bool top_down = (height_field & 0x80000000u) != 0;
+  const std::uint32_t height_magnitude = top_down ? 0u - height_field : height_field;
+  if (width_field < 1u || width_field > 16384u || height_magnitude < 1u ||
+      height_magnitude > 16384u) throw std::runtime_error("unsafe BMP dimensions");
+  const int width = static_cast<int>(width_field);
+  const int height = static_cast<int>(height_magnitude);
   const std::uint64_t pixel_bytes = std::uint64_t(width) * std::uint64_t(height) * 4u;
   const auto offset = U32(bytes, 10);
   if (offset < 54 || offset > bytes.size() || pixel_bytes > limit ||
@@ -163,7 +167,7 @@ ImageBuffer LoadBmp32(const std::filesystem::path& path) {
     throw std::runtime_error("BMP extent/inventory mismatch");
   std::vector<std::uint8_t> rgba(static_cast<std::size_t>(pixel_bytes));
   for (int y = 0; y < height; ++y) {
-    const int source_y = signed_height < 0 ? y : height - y - 1;
+    const int source_y = top_down ? y : height - y - 1;
     for (int x = 0; x < width; ++x) {
       const auto src = offset + (static_cast<std::size_t>(source_y) * width + x) * 4u;
       const auto dst = (static_cast<std::size_t>(y) * width + x) * 4u;

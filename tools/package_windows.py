@@ -15,7 +15,7 @@ import tempfile
 import urllib.parse
 import zipfile
 
-from verify_package import (FIXTURE_FILES, NOTICES, digest, safe_name, verify,
+from verify_package import (FIXTURE_FILES, NOTICES, OWNER_FILES, digest, safe_name, verify,
                             write_manifest)
 
 
@@ -157,6 +157,10 @@ def build(source: Path, binaries: Path, archive: Path, output: Path, expected_re
             shutil.copyfile(source / "fixtures/web" / name, fixture_dir / name)
         shutil.copyfile(source / "packaging/README.txt", stage / "README.txt")
         shutil.copyfile(source / "packaging/browse.cmd", stage / "browse.cmd")
+        for packaged, original in OWNER_FILES.items():
+            destination = stage / packaged
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source / original, destination)
         provenance = {"schema": "asciiomium-package-provenance-v1", "asciiomium_version": version,
                       "source": {"repository": "https://github.com/techrote/ASCIIomium", "revision": revision,
                                  "tree": tree, "dirty": False}, "cef": dependency,
