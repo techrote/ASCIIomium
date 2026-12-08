@@ -248,6 +248,21 @@ std::optional<CefPointerDispatch> CefPointerController::Translate(
   return std::nullopt;
 }
 
+std::vector<CefPointerDispatch> CefPointerController::CancelCaptureIfReleased(
+    const asciiomium::input::PointerEvent& input,
+    const asciiomium::geometry::ViewportSnapshot& viewport) {
+  using namespace asciiomium::input;
+  if (!captured_buttons_ || input.kind != PointerEventKind::Move ||
+      input.button != PointerButton::None || input.buttons != kPointerButtonNone ||
+      !viewport.valid() ||
+      (seen_geometry_ && viewport.generation < geometry_generation_) ||
+      !viewport.transform->TerminalCellToBrowser(input.column, input.row)) {
+    return {};
+  }
+  last_modifiers_ = input.modifiers;
+  return CancelCapture();
+}
+
 std::vector<CefPointerDispatch> CefPointerController::CancelCapture() {
   std::vector<CefPointerDispatch> result;
   if (captured_buttons_ || hover_inside_) {

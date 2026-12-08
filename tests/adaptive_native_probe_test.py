@@ -1,13 +1,37 @@
 """Independent portable probe I/O, reconstruction and malformed-input gates."""
 from __future__ import annotations
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 from pathlib import Path
 import struct
+import shutil
+import sys
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
+
+@contextmanager
+def preserved_temporary_directory():
+    temporary = Path(tempfile.mkdtemp(prefix="asciiomium-adaptive-probe-"))
+    try:
+        yield str(temporary)
+    except BaseException:
+        target = Path.cwd() / "Testing" / "Temporary" / temporary.name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(temporary, target)
+        print("Adaptive probe failure evidence retained: " + str(target), file=sys.stderr)
+        raise
+    finally:
+        shutil.rmtree(temporary, ignore_errors=True)
+
+def rgba_fingerprint(pixels):
+    value = 14695981039346656037
+    for pixel in pixels:
+        for channel in pixel:
+            value = ((value ^ channel) * 1099511628211) & ((1 << 64) - 1)
+    return format(value, "016x")
 
 def check(value, message):
     if not value:
@@ -81,7 +105,7 @@ def main():
     args = parser.parse_args()
     probe = args.probe.resolve(strict=True)
     cases = 0
-    with tempfile.TemporaryDirectory(prefix="asciiomium-adaptive-probe-") as temporary:
+    with preserved_temporary_directory() as temporary:
         root = Path(temporary)
         pixels = [((245, 210, 165, 255) if x >= y // 2 else (12, 35, 68, 255))
                   for y in range(8) for x in range(4)]
@@ -93,19 +117,25 @@ def main():
         common = ["--columns", "1", "--rows", "1", "--filter", "nearest",
                   "--fit", "stretch", "--colors", "true", "--samples", "4", "--warmup", "1"]
         identities = []
+        expected_fingerprint = rgba_fingerprint(pixels)
         for source in (top, bottom, ppm):
             name = source.stem + source.suffix.replace(".", "-")
             cells_path, svg_path = root / (name + ".json"), root / (name + ".svg")
             report = invoke(probe, "--input", source, *common, "--glyph", "adaptive-detail",
                             "--cells", cells_path, "--evidence-svg", svg_path)
             cells = json.loads(cells_path.read_text())
+            (root / (name + "-report.json")).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+            check(report["rgba_fnv1a64"] == expected_fingerprint,
+                  f"{name}: RGBA fingerprint {report['rgba_fnv1a64']} != independent expected {expected_fingerprint}; "
+                  f"cells={json.dumps(cells['cells'])}")
             check(reconstruction(cells) == svg_pixels(svg_path, 1, 1), "independent cells/SVG equality")
             check(report["coverage"] == "geometric-block-fallback-v1", "explicit unknown-font fallback")
             check(report["final_glyph_families"]["printable"] == 0 and
                   report["final_glyph_families"]["braille"] == 0, "fallback never invents masks")
             identities.append((report["rgba_fnv1a64"], cells["cells"]))
             cases += 1
-        check(identities[0] == identities[1] == identities[2], "BMP orientation and PPM source parity")
+        check(identities[0] == identities[1] == identities[2],
+              "BMP orientation and PPM source parity: actual=" + json.dumps(identities))
         for mode in ("halfblock", "quadrant", "braille", "adaptive-ui", "adaptive-motion"):
             report = invoke(probe, "--input", top, *common, "--glyph", mode, "--incremental")
             check(report["reused_cells"] == 4 and report["sampled_cells"] == 0, "warmed frozen-source full reuse")

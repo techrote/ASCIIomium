@@ -263,7 +263,7 @@ std::string_view FilterName(asciiomium::render::SamplingFilter filter) {
 void PrintUsage() {
   std::cout
       << "Usage: asciiomium_live [options]\n"
-      << "  --fixture NAME          index|flat-ui|colour-ramps|raster-imagery|motion-scroll|input-focus|creative-lab\n"
+      << "  --fixture NAME          index|flat-ui|colour-ramps|raster-imagery|motion-scroll|input-focus|creative-lab|render-lab|interaction\n"
       << "  --url URL               explicit URL instead of a bundled fixture\n"
       << "  --profile DIR           persistent profile (default LOCALAPPDATA/ASCIIomium/Profiles/Default)\n"
       << "  --private               isolated disposable profile; cannot combine with --profile\n"
@@ -313,7 +313,7 @@ void PrintUsage() {
       << "\nCtrl+Alt+O opens commands; Enter submits, Escape cancels.\n"
       << "Commands: open URL | back | forward | reload | hard-reload | stop | status | repaint | quit\n"
       << "          find TEXT | find-next | find-prev | find-clear | zoom-in | zoom-out | zoom-reset\n"
-      << "          copy | cut | paste | select-all | help\n"
+      << "          copy | cut | paste | select-all | undo | redo | help\n"
       << "          render show | render KEY VALUE | render defaults | render save | perf\n"
       << "Ctrl+Alt+Q exits interactive browser mode. Ctrl+C is forwarded to CEF.\n";
 }
@@ -1163,6 +1163,9 @@ void ForwardInput(
         std::cerr << '\n';
       }
 
+      for (const auto& recovered : pointer_controller->CancelCaptureIfReleased(decoded.pointer, viewport_snapshot)) {
+        if (client->SendPointerEvent(recovered)) { ++evidence->pointer_cef_events; ++evidence->input_cef_events; }
+      }
       const auto dispatch =
           pointer_controller->Translate(decoded.pointer, viewport_snapshot, options.wheel_delta,
               static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count()));

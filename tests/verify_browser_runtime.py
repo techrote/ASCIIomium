@@ -227,7 +227,8 @@ def main() -> None:
                 if scenario == "interaction":
                     evidence = record["probe"]["interaction"]
                     assert all(evidence[key] for key in (
-                        "ready", "outside_release", "capture_cancelled", "double_click_selection",
+                        "ready", "outside_release", "capture_cancelled", "lost_release_recovered",
+                        "double_click_selection",
                         "focused_frame_selection", "focused_frame_typing", "focused_frame_undo",
                         "focused_frame_redo", "input_rejected_after_close")), "native interaction gate incomplete"
                     assert evidence["mappings_verified"] == 4 and len(evidence["mappings"]) == 4

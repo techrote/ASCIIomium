@@ -70,6 +70,12 @@ class CefPointerController {
   // At most one leave and three releases, explicitly outside the browser.
   // Drain before command entry/suspension; never turn a held press into a click.
   [[nodiscard]] std::vector<CefPointerDispatch> CancelCapture();
+  // Recover an up packet lost outside the terminal, but only when an admitted
+  // current-geometry motion explicitly reports that no buttons remain down.
+  // Call after host-overlay admission, before Translate; drain returned events.
+  [[nodiscard]] std::vector<CefPointerDispatch> CancelCaptureIfReleased(
+      const asciiomium::input::PointerEvent& input,
+      const asciiomium::geometry::ViewportSnapshot& viewport);
   [[nodiscard]] asciiomium::input::PointerButtons captured_buttons() const noexcept {
     return captured_buttons_;
   }

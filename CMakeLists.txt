@@ -391,6 +391,10 @@ add_test(NAME render_settings COMMAND "$<TARGET_FILE:render_settings_tests>")
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 add_test(NAME vt_independent_decoder
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/verify_vt_replay.py" --self-test)
+add_test(NAME vt_replay_negative_controls
+  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/vt_replay_negative_test.py")
+add_test(NAME live_throughput_contract
+  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/live_throughput_test.py")
 add_test(NAME adaptive_native_probe
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/adaptive_native_probe_test.py"
     --probe "$<TARGET_FILE:asciiomium_adaptive_probe>")

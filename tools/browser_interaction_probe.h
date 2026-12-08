@@ -68,6 +68,7 @@ struct InteractionEvidence {
   std::uint64_t source_generation_before = 0, source_generation_after = 0;
   int mappings_verified = 0, repeated_navigation_cycles = 0;
   bool ready = false, outside_release = false, capture_cancelled = false;
+  bool lost_release_recovered = false;
   bool double_click_selection = false, focused_frame_selection = false;
   bool focused_frame_typing = false, focused_frame_undo = false, focused_frame_redo = false;
   bool input_rejected_after_close = false;
@@ -77,6 +78,7 @@ struct InteractionEvidence {
     out << "{\"ready\":" << yes(ready)
         << ",\"outside_release\":" << yes(outside_release)
         << ",\"capture_cancelled\":" << yes(capture_cancelled)
+        << ",\"lost_release_recovered\":" << yes(lost_release_recovered)
         << ",\"double_click_selection\":" << yes(double_click_selection)
         << ",\"focused_frame_selection\":" << yes(focused_frame_selection)
         << ",\"focused_frame_typing\":" << yes(focused_frame_typing)
@@ -184,6 +186,22 @@ class InteractionProbe {
     Wait([&] { return Read() && state_[Clicks] == clicks_before + 1; },
          "normal click did not recover after capture cancellation");
 
+    // Deliberately omit a terminal up packet. A later admitted SGR no-button
+    // hover is explicit physical-state evidence; production recovery must
+    // release outside, then resume hover and allow the next normal click.
+    const int lost_downs = state_[Downs], lost_clicks = state_[Clicks];
+    Mouse(0, cell, false);
+    Wait([&] { return Read() && state_[Downs] == lost_downs + 1; },
+         "lost-release test press not acknowledged");
+    cell = Hover(64, 40, 1);
+    Check(state_[Clicks] == lost_clicks && state_[Buttons] == 0 &&
+              pointers_.captured_buttons() == 0,
+          "explicit no-button recovery created a click or retained capture");
+    Mouse(0, cell, false); Mouse(0, cell, true);
+    Wait([&] { return Read() && state_[Clicks] == lost_clicks + 1; },
+         "normal click did not recover after a lost release packet");
+    evidence_.lost_release_recovered = true;
+
     viewport_ = geometry_.Publish(geometry::ViewportTransform::Create(configurations[1])).snapshot;
     cell = Hover(64, 110, 2);
     Mouse(0, cell, false); Mouse(0, cell, true);
@@ -281,6 +299,8 @@ class InteractionProbe {
           "SGR input fixture did not decode exactly one pointer");
     const auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(
         Clock::now().time_since_epoch()).count();
+    for (const auto& recovered : pointers_.CancelCaptureIfReleased(decoded.front().pointer, viewport_))
+      Send(recovered);
     const auto dispatch = pointers_.Translate(decoded.front().pointer, viewport_, 120,
                                               static_cast<std::uint64_t>(milliseconds));
     Check(dispatch.has_value() == admitted, "pointer admission differed from declared fixture expectation");

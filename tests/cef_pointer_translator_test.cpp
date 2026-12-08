@@ -416,6 +416,71 @@ void TestHostOverlayReleaseAdmission() {
           "command admission remains blocked during invalid geometry");
 }
 
+void TestExplicitNoButtonMotionRecoversLostRelease() {
+  using namespace asciiomium::input;
+  using namespace asciiomium::browser;
+  using namespace asciiomium::geometry;
+  ViewportState geometry;
+  const auto viewport = geometry.Publish(ViewportTransform::Create(
+      {80, 40, 0, 1600, 900, 0.5, FitMode::Contain})).snapshot;
+  CefPointerController pointer;
+  VtInputParser parser;
+  const auto decode = [&](std::string_view bytes) {
+    const auto events = parser.Feed(bytes);
+    Require(events.size() == 1 && events.front().is_pointer(),
+            "lost-release fixture uses one actual SGR pointer report");
+    return events.size() == 1 ? events.front().pointer : PointerEvent{};
+  };
+  const auto down = decode("\x1b[<0;41;16M");
+  Require(pointer.Translate(down, viewport, 120, 10).has_value(),
+          "lost-release fixture admits its original button down");
+  const auto other = decode("\x1b[<2;41;16M");
+  Require(pointer.Translate(other, viewport, 120, 11).has_value(),
+          "lost-release fixture also admits a second button");
+  const auto drag = decode("\x1b[<34;41;17M");
+  Require(pointer.CancelCaptureIfReleased(drag, viewport).empty() &&
+              pointer.captured_buttons() == (kPointerButtonLeft | kPointerButtonRight),
+          "single-button motion cannot infer release of other admitted buttons");
+  const auto wheel = decode("\x1b[<65;41;17M");
+  Require(pointer.CancelCaptureIfReleased(wheel, viewport).empty(),
+          "wheel with no reported button does not cancel capture");
+  const auto outside = decode("\x1b[<35;41;1M");
+  Require(pointer.CancelCaptureIfReleased(outside, viewport).empty(),
+          "unadmitted letterbox motion cannot claim current pointer authority");
+  const auto hover = decode("\x1b[<35;41;16M");
+  Require(pointer.CancelCaptureIfReleased(hover, {}).empty(),
+          "unknown geometry cannot recover capture from an unadmitted hover");
+  auto stale = viewport; stale.generation = 0;
+  Require(pointer.CancelCaptureIfReleased(hover, stale).empty(),
+          "superseded geometry cannot recover capture from a stale hover");
+  const auto cancellation = pointer.CancelCaptureIfReleased(hover, viewport);
+  Require(cancellation.size() == 3 && cancellation.front().mouse_leave &&
+              pointer.captured_buttons() == 0,
+          "explicit admitted no-button motion drains both lost releases");
+  for (std::size_t i = 1; i < cancellation.size(); ++i)
+    Require(cancellation[i].mouse_up && cancellation[i].event.x < 0 &&
+                cancellation[i].event.y < 0,
+            "lost-release recovery cannot synthesize an in-content click");
+  const auto resumed = pointer.Translate(hover, viewport, 120, 12);
+  Require(resumed && resumed->event.modifiers == 0 && !resumed->mouse_leave &&
+              resumed->event.x >= 0 && resumed->event.y >= 0,
+          "the same physical hover then resumes at the actual mapped coordinate");
+  const auto late_up = decode("\x1b[<0;41;16m");
+  Require(!pointer.Translate(late_up, viewport, 120, 13),
+          "late explicit up after no-button recovery is ignored");
+  const auto next = pointer.Translate(down, viewport, 120, 14);
+  Require(next && next->click_count == 1,
+          "the next admitted press starts a fresh click sequence");
+  Require(pointer.Translate(late_up, viewport, 120, 15).has_value(),
+          "new click releases normally after a lost-release recovery");
+  Require(pointer.CancelCaptureIfReleased(hover, viewport).empty(),
+          "ordinary no-button hover does not erase a completed click sequence");
+  const auto twice = pointer.Translate(down, viewport, 120, 16);
+  Require(twice && twice->click_count == 2,
+          "no-button recovery does not interfere with legitimate double-clicks");
+  (void)pointer.CancelCapture();
+}
+
 }  // namespace
 
 int main() {
@@ -429,6 +494,7 @@ int main() {
   TestCaptureCancellationAndInvalidGeometry();
   TestSameBatchPublishedGeometryAdmission();
   TestHostOverlayReleaseAdmission();
+  TestExplicitNoButtonMotionRecoversLostRelease();
 
   if (failures != 0) {
     std::cerr << failures << " CEF pointer translator assertion(s) failed\n";

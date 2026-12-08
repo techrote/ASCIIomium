@@ -10,6 +10,40 @@ permissions:
   contents: read
 
 jobs:
+  renderer-oracle:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Configure independent native renderer gate
+        shell: pwsh
+        run: cmake -S tools/native-renderer -B build/renderer-oracle -G "Visual Studio 17 2022" -A x64
+      - name: Build and test Debug renderer
+        shell: pwsh
+        run: |
+          cmake --build build/renderer-oracle --config Debug --parallel
+          if ($LASTEXITCODE -ne 0) { throw 'Debug renderer build failed' }
+          ctest --test-dir build/renderer-oracle -C Debug --output-on-failure --output-log "$PWD/build/renderer-oracle/debug.log"
+          if ($LASTEXITCODE -ne 0) { throw 'Debug renderer oracle failed' }
+      - name: Build and test Release renderer
+        shell: pwsh
+        run: |
+          cmake --build build/renderer-oracle --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { throw 'Release renderer build failed' }
+          ctest --test-dir build/renderer-oracle -C Release --output-on-failure --output-log "$PWD/build/renderer-oracle/release.log"
+          if ($LASTEXITCODE -ne 0) { throw 'Release renderer oracle failed' }
+      - name: Preserve exact oracle failure inputs and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: asciiomium-renderer-oracle
+          path: |
+            build/renderer-oracle/*.log
+            build/renderer-oracle/Testing/Temporary/**
+          if-no-files-found: warn
+
   build-and-test:
     runs-on: windows-2022
     timeout-minutes: 45
@@ -365,7 +399,7 @@ jobs:
           path: |
             build/ctest-*.log
             build/ctest-*.xml
-            build/Testing/Temporary/*
+            build/Testing/Temporary/**
           if-no-files-found: warn
 
       - name: Upload browser runtime evidence
@@ -416,6 +450,23 @@ jobs:
             build/color-modes-debug.svg
             build/color-modes-release.svg
           if-no-files-found: error
+
+      - name: Qualify actual CEF pixels, calibrated masks and every emitted frame
+        if: ${{ !cancelled() && steps.live_input_gate.outcome == 'success' }}
+        shell: pwsh
+        env:
+          EXPECTED_SOURCE_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          python tools/verify_renaissance.py --binary build/bin/RELEASE --output build/renaissance-evidence --expected-revision $env:EXPECTED_SOURCE_REVISION
+          if ($LASTEXITCODE -ne 0) { throw 'Renaissance CEF pixel/VT qualification failed' }
+
+      - name: Upload Renaissance visual and frame qualification
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: asciiomium-renaissance-visual
+          path: build/renaissance-evidence/
+          if-no-files-found: warn
 
       - name: Record private cleanup residue on failure
         if: failure()

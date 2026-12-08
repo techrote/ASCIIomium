@@ -202,6 +202,7 @@ def verify_svg(path,pixels,width,height):
     output=bytearray(width*height*3)
     for node in root:
         tag=node.tag.rsplit("}",1)[-1]
+        if tag in ("title","desc") and not list(node):continue
         if tag!="rect":raise ValueError("SVG contains unverified glyph or shape")
         fill=node.attrib.get("fill","black")
         color=(0,0,0) if fill=="black" else tuple(map(int,re.fullmatch(r"rgb\((\d+),(\d+),(\d+)\)",fill).groups()))

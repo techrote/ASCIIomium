@@ -158,12 +158,24 @@ def smoke(directory: Path, outside: Path, provenance: dict, evidence: dict) -> N
             raise ValueError("extracted version/ABI/source check failed: " + binary + "\n" + process.stdout + process.stderr)
         versions[binary] = process.stdout.strip()
     results = evidence["fixtures"] = []
-    for fixture, duration in (("flat-ui", "2200"), ("motion-scroll", "3000"), ("creative-lab", "5000")):
+    for fixture, duration in (("flat-ui", "2200"), ("motion-scroll", "3000"),
+                              ("creative-lab", "5000"), ("render-lab", "3500"),
+                              ("interaction", "2200")):
         report = outside / (fixture + ".json")
         command = [str(directory / "asciiomium_live.exe"), "--private", "--fixture", fixture,
                    "--no-terminal", "--quiet", "--duration-ms", duration, "--report", str(report)]
         if fixture == "flat-ui":
             command += ["--freeze"]
+        if fixture == "render-lab":
+            # This is actual CEF paint -> measured masks -> selected VT, not
+            # a version/CLI-only smoke. The independent renderer runs on every
+            # identical immutable source frame and failure stops this run.
+            command += ["--render-profile", "ui", "--atlas-font", "Consolas",
+                        "--emitter", "compact", "--pacing", "deadline",
+                        "--verify-incremental", "--compare-emitter"]
+        if fixture == "interaction":
+            command += ["--width", "640", "--height", "360",
+                        "--columns", "80", "--rows", "40"]
         result_entry = {"fixture": fixture, "result": None}
         results.append(result_entry)
         try:
@@ -181,6 +193,33 @@ def smoke(directory: Path, outside: Path, provenance: dict, evidence: dict) -> N
             raise ValueError("extracted browser produced no valid report")
         if not (result["load"]["complete"] and result["runtime"]["closed_cleanly"] and result["browser"]["profile_cleanup"] and result["fixture_resolution"] == "executable-relative" and result["scheduler"]["rendered_frames"] > 0):
             raise ValueError("extracted runtime/fixture/cleanup evidence failed")
+        identity = result["telemetry"]["identity"]
+        configuration = result["telemetry"]["configuration"]
+        if not (identity["source_revision"] == provenance["source"]["revision"] and
+                identity["source_tree"] == provenance["source"]["tree"] and
+                identity["source_dirty"] is False and identity["cef_headers_match_runtime"] and
+                identity["cef_compile"] == provenance["cef"]["version"] and
+                configuration["fixture_id"] == fixture and not configuration["terminal_output"] and
+                result["load"]["error_code"] == 0 and not result["callbacks"]["failed"]):
+            raise ValueError("extracted source/CEF/callback identity differs")
+        if fixture == "render-lab":
+            renderer = result["renderer"]
+            rendered = result["scheduler"]["rendered_frames"]
+            if not (renderer["glyph_encoder"] == "adaptive-ui-v1" and
+                    renderer["atlas_font"] == "Consolas" and
+                    renderer["atlas_model"] == "gdi-grayscale-selected-font-not-terminal-verified" and
+                    renderer["atlas_requested_glyphs"] >= renderer["atlas_glyph_count"] > 0 and
+                    renderer["atlas_pixel_width"] > 0 and renderer["atlas_pixel_height"] > 0 and
+                    re.fullmatch(r"[0-9a-f]{16}", renderer["atlas_fingerprint"]) and
+                    renderer["incremental"] and renderer["incremental_verify"] and
+                    renderer["incremental_verified_frames"] == rendered and rendered > 1 and
+                    renderer["pacing"] == "start-deadline-v1" and
+                    configuration["emitter"] == "compact" and
+                    result["emission"]["comparison_enabled"] and
+                    result["emission"]["same_frame_full_bytes"] > 0 and
+                    result["emission"]["same_frame_differential_bytes"] > 0):
+                raise ValueError("extracted adaptive rendering/reference/VT smoke failed")
+
         if fixture in ("motion-scroll", "creative-lab") and result["source"]["view_paint_count"] < 10:
             raise ValueError("packaged animation did not paint repeatedly")
     if inventory(directory) != before:
