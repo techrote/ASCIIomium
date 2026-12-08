@@ -129,6 +129,8 @@ set_target_properties(asciiomium_input PROPERTIES FOLDER "ASCIIomium")
 # Pure offline renderer. This target deliberately has no dependency on CEF,
 # Win32 terminal I/O, stdout or the terminal runtime.
 add_library(asciiomium_render STATIC
+  src/render/adaptive_glyphs.cpp
+  src/render/adaptive_glyphs.h
   src/render/color_quantizer.cpp
   src/render/color_quantizer.h
   src/render/glyph_atlas.cpp
@@ -142,6 +144,10 @@ target_include_directories(asciiomium_render PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}
 target_link_libraries(asciiomium_render PUBLIC asciiomium_geometry)
 target_compile_features(asciiomium_render PUBLIC cxx_std_20)
 set_target_properties(asciiomium_render PROPERTIES FOLDER "ASCIIomium")
+
+add_library(asciiomium_render_settings STATIC src/app/render_settings.cpp src/app/render_settings.h)
+target_link_libraries(asciiomium_render_settings PUBLIC asciiomium_render)
+target_compile_features(asciiomium_render_settings PUBLIC cxx_std_20)
 
 add_library(asciiomium_benchmark_support STATIC
   src/benchmark/benchmark_result.cpp
@@ -233,6 +239,7 @@ set_target_properties(asciiomium PROPERTIES FOLDER "ASCIIomium")
 
 add_executable(asciiomium_live src/app/live_main.cpp src/app/windows_glyph_atlas.cpp src/app/windows_glyph_atlas.h)
 target_link_libraries(asciiomium_live PRIVATE
+  asciiomium_render_settings
   asciiomium_build_info
   asciiomium_resources
   asciiomium_browser
@@ -351,6 +358,12 @@ asciiomium_stage_cef_browser_runtime(asciiomium_cef_capture)
 asciiomium_stage_cef_browser_runtime(asciiomium_runtime_probe)
 
 enable_testing()
+add_executable(adaptive_glyph_tests tests/adaptive_glyph_test.cpp)
+target_link_libraries(adaptive_glyph_tests PRIVATE asciiomium_render)
+add_test(NAME adaptive_glyph COMMAND "$<TARGET_FILE:adaptive_glyph_tests>")
+add_executable(render_settings_tests tests/render_settings_test.cpp)
+target_link_libraries(render_settings_tests PRIVATE asciiomium_render_settings)
+add_test(NAME render_settings COMMAND "$<TARGET_FILE:render_settings_tests>")
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 add_test(NAME runtime_process_evidence
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime_process_test.py")

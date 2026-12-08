@@ -1,7 +1,10 @@
 #pragma once
 
+#include <array>
+#include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "geometry/viewport_transform.h"
 #include "include/cef_browser.h"
@@ -21,6 +24,7 @@ struct CefPointerDispatch {
   asciiomium::input::PointerButton button =
       asciiomium::input::PointerButton::None;
   bool mouse_up = false;
+  bool mouse_leave = false;
   int click_count = 1;
   int delta_x = 0;
   int delta_y = 0;
@@ -36,5 +40,48 @@ struct CefPointerDispatch {
 
 [[nodiscard]] std::string DescribeCefPointerDispatch(
     const CefPointerDispatch& dispatch);
+
+// Main-thread owner for capture and cell-granular multi-click recognition.
+// Trusts only button presses actually admitted to CEF, never parser button
+// state left over from a rejected letterbox/overlay press.
+class CefPointerController {
+ public:
+  explicit CefPointerController(std::uint32_t double_click_milliseconds = 500) noexcept
+      : double_click_milliseconds_(double_click_milliseconds) {}
+  [[nodiscard]] std::optional<CefPointerDispatch> Translate(
+      const asciiomium::input::PointerEvent& input,
+      const asciiomium::geometry::ViewportSnapshot& viewport,
+      int wheel_delta_per_notch,
+      std::uint64_t monotonic_milliseconds) noexcept;
+  // At most one leave and three releases, explicitly outside the browser.
+  // Drain before command entry/suspension; never turn a held press into a click.
+  [[nodiscard]] std::vector<CefPointerDispatch> CancelCapture();
+  [[nodiscard]] asciiomium::input::PointerButtons captured_buttons() const noexcept {
+    return captured_buttons_;
+  }
+
+ private:
+  struct Press {
+    int column = 0, row = 0, click_count = 1;
+    std::uint64_t generation = 0;
+    asciiomium::input::KeyModifiers modifiers = 0;
+    bool click_eligible = false;
+  };
+  struct Click {
+    asciiomium::input::PointerButton button = asciiomium::input::PointerButton::None;
+    int column = 0, row = 0, count = 0;
+    std::uint64_t generation = 0, released_at = 0;
+    asciiomium::input::KeyModifiers modifiers = 0;
+    bool valid = false;
+  };
+  std::uint32_t double_click_milliseconds_ = 500;
+  asciiomium::input::PointerButtons captured_buttons_ = 0;
+  asciiomium::input::KeyModifiers last_modifiers_ = 0;
+  std::array<Press, 3> presses_{};
+  Click last_click_{};
+  std::uint64_t geometry_generation_ = 0;
+  bool seen_geometry_ = false;
+  bool hover_inside_ = false;
+};
 
 }  // namespace asciiomium::browser

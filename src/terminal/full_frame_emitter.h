@@ -26,6 +26,9 @@ struct FullFrameEmission {
 // for non-Unicode scalar values (surrogates or values above U+10FFFF).
 [[nodiscard]] std::string EncodeUtf8(char32_t codepoint);
 
+// Same scalar validation and bytes as EncodeUtf8, without a per-glyph temporary.
+void AppendUtf8(std::string& output, char32_t codepoint);
+
 // Human-readable representation for golden tests/debugging. ESC is rendered
 // as <ESC>; other non-ASCII bytes are rendered as \xHH.
 [[nodiscard]] std::string EscapeVtForDebug(std::string_view bytes);

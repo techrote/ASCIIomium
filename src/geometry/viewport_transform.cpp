@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace asciiomium::geometry {
@@ -212,6 +213,21 @@ ViewportPublishResult ViewportState::Publish(
   result.changed = true;
   result.snapshot = ViewportSnapshot{transform_, generation_};
   return result;
+}
+
+std::optional<BrowserPoint> ViewportTransform::ProjectTerminalCellToBrowser(
+    int column, int row) const noexcept {
+  const double sample_x = static_cast<double>(column) + 0.5;
+  const double sample_y =
+      (static_cast<double>(row) - config_.reserved_rows) * 2.0 + 1.0;
+  const double x = std::floor((sample_x - content_sample_rect_.x) /
+                             content_sample_rect_.width * config_.browser_width);
+  const double y = std::floor((sample_y - content_sample_rect_.y) /
+                             content_sample_rect_.height * config_.browser_height);
+  if (!std::isfinite(x) || !std::isfinite(y) ||
+      x < std::numeric_limits<int>::min() || x > std::numeric_limits<int>::max() ||
+      y < std::numeric_limits<int>::min() || y > std::numeric_limits<int>::max()) return std::nullopt;
+  return BrowserPoint{static_cast<int>(x), static_cast<int>(y)};
 }
 
 ViewportSnapshot ViewportState::Snapshot() const {

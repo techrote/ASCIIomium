@@ -4,11 +4,13 @@
 #include <windows.h>
 
 #include <iostream>
+#include <limits>
 
 #include "browser/cef_pointer_translator.h"
 #include "geometry/viewport_transform.h"
 #include "include/internal/cef_types.h"
 #include "input/pointer_event.h"
+#include "input/vt_input_parser.h"
 
 namespace {
 
@@ -218,6 +220,121 @@ void TestInvalidTranslation() {
           "non-positive wheel scale is rejected");
 }
 
+
+void TestAdmittedCaptureAndOutsideRelease() {
+  using namespace asciiomium::input;
+  using namespace asciiomium::browser;
+  asciiomium::geometry::ViewportState geometry;
+  const auto viewport = geometry.Publish(asciiomium::geometry::ViewportTransform::Create(
+      {80, 40, 0, 1600, 900, 0.5, asciiomium::geometry::FitMode::Contain})).snapshot;
+  CefPointerController controller;
+  VtInputParser parser;
+  std::uint64_t now = 100;
+  auto feed = [&](std::string_view bytes) -> std::optional<CefPointerDispatch> {
+    const auto events = parser.Feed(bytes);
+    Require(events.size() == 1 && events[0].is_pointer(), "capture fixture has one real SGR pointer report");
+    if (events.size() != 1 || !events[0].is_pointer()) return std::nullopt;
+    return controller.Translate(events[0].pointer, viewport, 120, now++);
+  };
+  Require(!feed("\x1b[<0;41;9M"), "letterbox press does not acquire capture");
+  const auto phantom = feed("\x1b[<32;41;11M");
+  Require(phantom && (phantom->event.modifiers & EVENTFLAG_LEFT_MOUSE_BUTTON) == 0,
+          "rejected parser button state cannot create a phantom CEF drag");
+  Require(!feed("\x1b[<0;41;11m"), "unadmitted release never becomes an in-content click");
+  const auto down = feed("\x1b[<0;41;11M");
+  Require(down && !down->mouse_up && controller.captured_buttons() == kPointerButtonLeft,
+          "admitted content press acquires capture");
+  const auto drag = feed("\x1b[<32;41;9M");
+  Require(drag && drag->event.y < 0 && !drag->mouse_leave &&
+              (drag->event.modifiers & EVENTFLAG_LEFT_MOUSE_BUTTON) != 0,
+          "captured drag into letterbox uses a real outside coordinate");
+  const auto up = feed("\x1b[<0;41;9m");
+  Require(up && up->mouse_up && up->event.y < 0 && controller.captured_buttons() == 0 &&
+              (up->event.modifiers & EVENTFLAG_LEFT_MOUSE_BUTTON) == 0,
+          "letterbox release reaches Chromium and drains capture without a fabricated click");
+  Require(!feed("\x1b[<0;41;9m"), "duplicate release is ignored");
+  const auto move = feed("\x1b[<35;41;11M");
+  Require(move && move->event.modifiers == 0 && !move->mouse_leave, "hover resumes without stuck buttons");
+  const auto leave = feed("\x1b[<35;41;9M");
+  Require(leave && leave->mouse_leave && leave->event.y < 0, "ordinary hover sends an explicit mouse leave");
+  Require(!feed("\x1b[<35;41;8M"), "repeated outside hover is coalesced without new CEF input");
+}
+
+void TestMultiClickAndGeometryReset() {
+  using namespace asciiomium::input;
+  using namespace asciiomium::browser;
+  asciiomium::geometry::ViewportState geometry;
+  auto viewport = geometry.Publish(MakeStretch()).snapshot;
+  CefPointerController controller(400);
+  PointerEvent event;
+  event.column = 1; event.row = 1; event.button = PointerButton::Left;
+  std::uint64_t time = 1000;
+  auto click = [&](int expected) {
+    event.kind = PointerEventKind::ButtonPress;
+    const auto down = controller.Translate(event, viewport, 120, time);
+    Require(down && down->click_count == expected && !down->mouse_up, "multi-click down count is deterministic");
+    event.kind = PointerEventKind::ButtonRelease;
+    const auto up = controller.Translate(event, viewport, 120, time + 10);
+    Require(up && up->click_count == expected && up->mouse_up, "multi-click release retains the admitted down count");
+    time += 100;
+  };
+  click(1); click(2); click(3); click(1);
+  time += 1000; click(1);
+  event.kind = PointerEventKind::Move; event.column = 2;
+  Require(controller.Translate(event, viewport, 120, time).has_value(), "motion admitted");
+  event.column = 1; click(1);
+  const auto stale = viewport;
+  viewport = geometry.Publish(MakeStretch(8)).snapshot;
+  click(1);
+  event.kind = PointerEventKind::ButtonPress;
+  Require(!controller.Translate(event, stale, 120, time), "new presses cannot use a superseded geometry generation");
+  time = 2; click(1);
+  event.kind = PointerEventKind::ButtonPress;
+  Require(controller.Translate(event, viewport, 120, 10000).has_value(), "capture before rapid resize");
+  viewport = geometry.Publish(MakeStretch(7)).snapshot;
+  event.kind = PointerEventKind::ButtonRelease;
+  const auto resized = controller.Translate(event, viewport, 120, 10010);
+  const auto expected = viewport.transform->TerminalCellToBrowser(event.column, event.row);
+  Require(resized && expected && resized->event.x == expected->x && resized->event.y == expected->y &&
+              controller.captured_buttons() == 0,
+          "release after resize uses the current authoritative mapping and drains capture");
+}
+
+void TestCaptureCancellationAndInvalidGeometry() {
+  using namespace asciiomium::input;
+  using namespace asciiomium::browser;
+  asciiomium::geometry::ViewportState geometry;
+  const auto viewport = geometry.Publish(MakeStretch()).snapshot;
+  CefPointerController controller;
+  PointerEvent event;
+  event.kind = PointerEventKind::ButtonPress; event.button = PointerButton::Left;
+  Require(controller.Translate(event, viewport, 120, 1).has_value(), "left capture before cancellation");
+  event.button = PointerButton::Right;
+  Require(controller.Translate(event, viewport, 120, 2).has_value(), "right capture before cancellation");
+  const auto cancel = controller.CancelCapture();
+  Require(cancel.size() == 3 && cancel[0].mouse_leave, "two captures drain with one leave and two releases");
+  for (std::size_t i = 1; i < cancel.size(); ++i)
+    Require(cancel[i].mouse_up && cancel[i].event.x < 0 && cancel[i].event.y < 0,
+            "cancellation releases cannot activate an in-content target");
+  Require(!cancel.empty() && cancel.back().event.modifiers == 0 && controller.captured_buttons() == 0,
+          "cancelled button flags are fully drained");
+  Require(controller.CancelCapture().empty(), "repeat cancellation emits nothing");
+  event.kind = PointerEventKind::ButtonRelease;
+  Require(!controller.Translate(event, viewport, 120, 3), "late release after cancellation is ignored");
+  event.kind = PointerEventKind::ButtonPress;
+  Require(controller.Translate(event, viewport, 120, 4).has_value(), "new capture starts normally");
+  event.kind = PointerEventKind::ButtonRelease;
+  const auto suspended = controller.Translate(event, {}, 120, 5);
+  Require(suspended && suspended->mouse_up && suspended->event.x == -1 && suspended->event.y == -1 &&
+              controller.captured_buttons() == 0,
+          "release during invalid geometry cancels outside instead of being dropped");
+  event.kind = PointerEventKind::ButtonPress;
+  Require(!controller.Translate(event, {}, 120, 6), "invalid geometry cannot admit a new press");
+  event.kind = PointerEventKind::Wheel;
+  event.wheel_y = std::numeric_limits<int>::max();
+  Require(!controller.Translate(event, viewport, 120, 7), "wheel arithmetic overflow is rejected");
+}
+
 }  // namespace
 
 int main() {
@@ -226,6 +343,9 @@ int main() {
   TestLetterboxAndResizeMapping();
   TestOddCornerAndCentreMapping();
   TestInvalidTranslation();
+  TestAdmittedCaptureAndOutsideRelease();
+  TestMultiClickAndGeometryReset();
+  TestCaptureCancellationAndInvalidGeometry();
 
   if (failures != 0) {
     std::cerr << failures << " CEF pointer translator assertion(s) failed\n";

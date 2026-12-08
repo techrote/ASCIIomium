@@ -407,6 +407,31 @@ TerminalCell AtlasCell(ImageView source,const asciiomium::geometry::RectD& conte
         col*kAtlasColumns+x,row*kAtlasRows+y,config);
   return config.atlas->Fit(samples,quantizer);
 }
+TerminalCell AdaptiveCell(ImageView source,
+                          const asciiomium::geometry::RectD& content,
+                          int col, int row, GlyphMode mode,
+                          const RenderConfig& config,
+                          const ColorQuantizer& quantizer) {
+  std::array<Rgb8, kAtlasSamples> samples{};
+  if (mode == GlyphMode::AdaptiveMotion && config.adaptive_quality < 2) {
+    // Explicit motion quality contract: eight area samples expanded to the
+    // fitting lattice. It reduces sampling, without inventing dot masks or
+    // carrying stale source information across frames.
+    const asciiomium::geometry::RectD coarse{
+        content.x * 0.5, content.y * 0.5, content.width * 0.5, content.height * 0.5};
+    for (int y = 0; y < 4; ++y) for (int x = 0; x < 2; ++x) {
+      const auto sample = Sample(source, coarse, col * 2 + x, row * 4 + y, config);
+      for (int dy = 0; dy < 2; ++dy) for (int dx = 0; dx < 2; ++dx)
+        samples[static_cast<std::size_t>((y * 2 + dy) * kAtlasColumns + x * 2 + dx)] = sample;
+    }
+  } else {
+    for (int y = 0; y < kAtlasRows; ++y) for (int x = 0; x < kAtlasColumns; ++x)
+      samples[static_cast<std::size_t>(y * kAtlasColumns + x)] =
+          Sample(source, content, col * kAtlasColumns + x, row * kAtlasRows + y, config);
+  }
+  const auto& atlas = config.adaptive_atlas ? *config.adaptive_atlas : AdaptiveFallbackAtlas();
+  return atlas.Fit(samples, quantizer, AdaptiveStyleForMode(mode), config.adaptive_quality);
+}
 TerminalCell SpatialCell(ImageView source, const asciiomium::geometry::RectD& content,
                          int col, int content_row, int subrows,
                          GlyphMode mode, const RenderConfig& config,
@@ -427,6 +452,9 @@ std::string_view GlyphModeName(GlyphMode mode) noexcept {
     case GlyphMode::Quadrant: return "quadrant-2x2";
     case GlyphMode::Braille: return "braille-2x4";
     case GlyphMode::Atlas: return "font-atlas-4x8";
+    case GlyphMode::AdaptiveUi: return "adaptive-ui-v1";
+    case GlyphMode::AdaptiveDetail: return "adaptive-detail-v1";
+    case GlyphMode::AdaptiveMotion: return "adaptive-motion-v1";
   }
   return "unknown";
 }
@@ -437,8 +465,20 @@ bool TryParseGlyphMode(std::string_view text, GlyphMode* mode) noexcept {
   else if (text == "quadrant") *mode = GlyphMode::Quadrant;
   else if (text == "braille") *mode = GlyphMode::Braille;
   else if (text == "atlas") *mode = GlyphMode::Atlas;
+  else if (text == "adaptive-ui") *mode = GlyphMode::AdaptiveUi;
+  else if (text == "adaptive-detail") *mode = GlyphMode::AdaptiveDetail;
+  else if (text == "adaptive-motion") *mode = GlyphMode::AdaptiveMotion;
   else return false;
   return true;
+}
+
+bool IsAdaptiveGlyphMode(GlyphMode mode) noexcept {
+  return mode == GlyphMode::AdaptiveUi || mode == GlyphMode::AdaptiveDetail || mode == GlyphMode::AdaptiveMotion;
+}
+AdaptiveStyle AdaptiveStyleForMode(GlyphMode mode) noexcept {
+  if (mode == GlyphMode::AdaptiveDetail) return AdaptiveStyle::Detail;
+  if (mode == GlyphMode::AdaptiveMotion) return AdaptiveStyle::Motion;
+  return AdaptiveStyle::Ui;
 }
 
 int DecodeSpatialGlyph(char32_t glyph, GlyphMode mode) noexcept {
@@ -464,15 +504,17 @@ TerminalFrame RenderGlyphs(
     ImageView source, const asciiomium::geometry::ViewportTransform& transform,
     GlyphMode mode, const RenderConfig& config) {
   if (mode == GlyphMode::HalfBlock) return RenderHalfBlock(source, transform, config);
-  if (mode != GlyphMode::Quadrant && mode != GlyphMode::Braille && mode != GlyphMode::Atlas)
+  const bool adaptive = IsAdaptiveGlyphMode(mode);
+  if (mode != GlyphMode::Quadrant && mode != GlyphMode::Braille && mode != GlyphMode::Atlas && !adaptive)
     throw std::invalid_argument("invalid glyph mode");
   if (mode == GlyphMode::Atlas && !config.atlas) throw std::invalid_argument("atlas mode requires measured masks");
+  if (adaptive && config.adaptive_quality > 2) throw std::invalid_argument("adaptive quality must be 0..2");
   if (!source.valid() || source.width != transform.browser_width() ||
       source.height != transform.browser_height())
     throw std::invalid_argument("source does not match authoritative viewport");
 
-  const int subrows = mode == GlyphMode::Atlas ? kAtlasRows : (mode == GlyphMode::Braille ? 4 : 2);
-  const int subcols = mode == GlyphMode::Atlas ? kAtlasColumns : 2;
+  const int subrows = (mode == GlyphMode::Atlas || adaptive) ? kAtlasRows : (mode == GlyphMode::Braille ? 4 : 2);
+  const int subcols = (mode == GlyphMode::Atlas || adaptive) ? kAtlasColumns : 2;
   const double ys = subrows / 2.0;
   const auto& old = transform.content_sample_rect();
   const asciiomium::geometry::RectD content{
@@ -489,7 +531,9 @@ TerminalFrame RenderGlyphs(
         cells.push_back({U' ', blank, blank});
         continue;
       }
-      cells.push_back(mode == GlyphMode::Atlas
+      cells.push_back(adaptive
+          ? AdaptiveCell(source,content,col,row-transform.reserved_rows(),mode,config,quantizer)
+          : mode == GlyphMode::Atlas
           ? AtlasCell(source,content,col,row-transform.reserved_rows(),config,quantizer)
           : SpatialCell(source, content, col,
               row - transform.reserved_rows(), subrows, mode, config, quantizer));
@@ -504,6 +548,7 @@ void IncrementalGlyphRenderer::Reset() noexcept {
   std::vector<std::uint8_t>().swap(previous_source_);
   previous_frame_ = TerminalFrame{};
   atlas_masks_.clear();
+  adaptive_masks_.clear();
   stats_ = {};
 }
 
@@ -513,9 +558,11 @@ TerminalFrame IncrementalGlyphRenderer::Render(
   if (!source.valid() || source.width != transform.browser_width() ||
       source.height != transform.browser_height())
     throw std::invalid_argument("source does not match authoritative viewport");
-  if (mode != GlyphMode::HalfBlock && mode != GlyphMode::Quadrant && mode != GlyphMode::Braille && mode != GlyphMode::Atlas)
+  const bool adaptive = IsAdaptiveGlyphMode(mode);
+  if (mode != GlyphMode::HalfBlock && mode != GlyphMode::Quadrant && mode != GlyphMode::Braille && mode != GlyphMode::Atlas && !adaptive)
     throw std::invalid_argument("invalid glyph mode");
   if (mode == GlyphMode::Atlas && !config.atlas) throw std::invalid_argument("atlas mode requires measured masks");
+  if (adaptive && config.adaptive_quality > 2) throw std::invalid_argument("adaptive quality must be 0..2");
 
   const int cols = transform.terminal_columns(), rows = transform.terminal_rows();
   const auto count = static_cast<std::size_t>(cols) * rows;
@@ -539,6 +586,8 @@ TerminalFrame IncrementalGlyphRenderer::Render(
       filter_ == config.filter && background_ == config.alpha_background &&
       perceptual_ == (perceptual != nullptr) && dither_strength_ == config.dither_strength &&
       (mode != GlyphMode::Atlas || atlas_masks_ == config.atlas->masks()) &&
+      (!adaptive || (adaptive_quality_ == config.adaptive_quality &&
+          (config.adaptive_atlas ? adaptive_masks_ == config.adaptive_atlas->masks() : adaptive_masks_.empty()))) &&
       previous_source_.size() == bytes && previous_frame_.size() == count;
   IncrementalRenderStats next{};
   std::vector<std::uint8_t> dirty;
@@ -584,8 +633,8 @@ TerminalFrame IncrementalGlyphRenderer::Render(
     auto cells = previous_frame_.cells();
     static const ModeQuantizer truecolor(ColorMode::TrueColor);
     const ColorQuantizer& quantizer = config.quantizer ? *config.quantizer : truecolor;
-    const int subrows = mode == GlyphMode::Atlas ? kAtlasRows : (mode == GlyphMode::Braille ? 4 : 2);
-    const int subcols = mode == GlyphMode::Atlas ? kAtlasColumns : 2;
+    const int subrows = (mode == GlyphMode::Atlas || adaptive) ? kAtlasRows : (mode == GlyphMode::Braille ? 4 : 2);
+    const int subcols = (mode == GlyphMode::Atlas || adaptive) ? kAtlasColumns : 2;
     const auto& old = transform.content_sample_rect();
     const double ys = subrows / 2.0;
     const asciiomium::geometry::RectD spatial{old.x * subcols, old.y * ys, old.width * subcols, old.height * ys};
@@ -599,6 +648,8 @@ TerminalFrame IncrementalGlyphRenderer::Render(
           const auto upper = quantizer.Quantize(Sample(source, old, col, cr * 2, config));
           const auto lower = quantizer.Quantize(Sample(source, old, col, cr * 2 + 1, config));
           cells[i] = {kUpperHalfBlock, upper, lower};
+        } else if (adaptive) {
+          cells[i] = AdaptiveCell(source,spatial,col,cr,mode,config,quantizer);
         } else if (mode == GlyphMode::Atlas) {
           cells[i] = AtlasCell(source,spatial,col,cr,config,quantizer);
         } else {
@@ -614,6 +665,8 @@ TerminalFrame IncrementalGlyphRenderer::Render(
   // source/frame state if an allocation fails. Prepare both owning copies first.
   auto committed_frame = frame;
   auto committed_masks = mode == GlyphMode::Atlas ? config.atlas->masks() : std::vector<GlyphMask>{};
+  auto committed_adaptive_masks = adaptive && config.adaptive_atlas
+      ? config.adaptive_atlas->masks() : std::vector<GlyphMask>{};
   // Reuse allocation after a stable geometry; resize may throw before any
   // source bytes are modified. The following row copies cannot throw.
   previous_source_.resize(bytes);
@@ -629,7 +682,9 @@ TerminalFrame IncrementalGlyphRenderer::Render(
   background_ = config.alpha_background;
   perceptual_ = perceptual != nullptr;
   dither_strength_ = config.dither_strength;
+  adaptive_quality_ = config.adaptive_quality;
   atlas_masks_ = std::move(committed_masks);
+  adaptive_masks_ = std::move(committed_adaptive_masks);
   stats_ = next;
   return frame;
 }

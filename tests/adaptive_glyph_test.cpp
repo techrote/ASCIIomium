@@ -1,0 +1,360 @@
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "render/halfblock_renderer.h"
+
+namespace {
+using namespace asciiomium::render;
+using asciiomium::geometry::ViewportTransform;
+unsigned checks = 0;
+std::uint64_t equality_frames = 0;
+unsigned legacy_jitter_switches = 0, adaptive_jitter_switches = 0;
+
+void Expect(bool condition, const std::string& message) {
+  ++checks;
+  if (!condition) throw std::runtime_error(message);
+}
+
+// Independent reconstruction: do not use BlendCoverage or a renderer decoder.
+Rgb8 Reconstruct(const TerminalCell& cell, const GlyphMask& mask, std::size_t i) {
+  const auto blend = [&](unsigned a, unsigned b) {
+    return static_cast<std::uint8_t>((a * unsigned(mask.coverage[i]) +
+        b * (255u - unsigned(mask.coverage[i])) + 127u) / 255u);
+  };
+  return {blend(cell.foreground.rgb.r, cell.background.rgb.r),
+          blend(cell.foreground.rgb.g, cell.background.rgb.g),
+          blend(cell.foreground.rgb.b, cell.background.rgb.b)};
+}
+
+std::array<Rgb8, kAtlasSamples> Painted(const GlyphMask& mask,
+                                       Rgb8 fg = {241, 209, 173},
+                                       Rgb8 bg = {11, 31, 57}) {
+  std::array<Rgb8, kAtlasSamples> result{};
+  const TerminalCell cell{mask.glyph, TerminalColor::Rgb(fg), TerminalColor::Rgb(bg)};
+  for (std::size_t i = 0; i < result.size(); ++i) result[i] = Reconstruct(cell, mask, i);
+  return result;
+}
+
+std::uint64_t ReconstructionError(const std::array<Rgb8, kAtlasSamples>& samples,
+                                  const TerminalCell& cell, const AdaptiveGlyphAtlas& atlas) {
+  const auto* mask = atlas.Find(cell.glyph);
+  Expect(mask != nullptr, "every emitted glyph has a reconstruction mask");
+  std::uint64_t error = 0;
+  for (std::size_t i = 0; i < samples.size(); ++i) {
+    const auto p = Reconstruct(cell, *mask, i);
+    const int r = int(p.r) - samples[i].r, g = int(p.g) - samples[i].g, b = int(p.b) - samples[i].b;
+    error += static_cast<unsigned>(r*r + g*g + b*b);
+  }
+  return error;
+}
+
+ImageBuffer Image(const std::array<Rgb8, kAtlasSamples>& samples) {
+  std::vector<std::uint8_t> bytes;
+  for (auto p : samples) bytes.insert(bytes.end(), {p.r, p.g, p.b, 255});
+  return ImageBuffer(kAtlasColumns, kAtlasRows, std::move(bytes));
+}
+
+// These are synthetic test calibration masks, not claimed installed-font data.
+// Fractional ink deliberately differs from ideal block/Braille rectangles.
+AdaptiveGlyphAtlas TestAtlas() {
+  auto masks = AdaptiveFallbackAtlas().masks();
+  GlyphMask slash, backslash, bar, hash;
+  slash.glyph = U'/'; backslash.glyph = U'\\'; bar.glyph = U'|'; hash.glyph = U'#';
+  for (int y = 0; y < 8; ++y) {
+    const int diagonal = 3 - y / 2;
+    slash.coverage[static_cast<std::size_t>(y * 4 + diagonal)] = 220;
+    backslash.coverage[static_cast<std::size_t>(y * 4 + 3 - diagonal)] = 220;
+    bar.coverage[static_cast<std::size_t>(y * 4 + 1)] = 210;
+    bar.coverage[static_cast<std::size_t>(y * 4 + 2)] = 35;
+    for (int x = 0; x < 4; ++x)
+      hash.coverage[static_cast<std::size_t>(y * 4 + x)] = ((y + x) & 1) ? 30 : 225;
+  }
+  masks.insert(masks.end(), {slash, backslash, bar, hash});
+  constexpr std::array<unsigned, 8> unicode_bits{1, 8, 2, 16, 4, 32, 64, 128};
+  for (unsigned bits = 1; bits <= 255; ++bits) {
+    GlyphMask braille;
+    braille.glyph = static_cast<char32_t>(0x2800 + bits);
+    for (unsigned dot = 0; dot < 8; ++dot) if (bits & unicode_bits[dot]) {
+      const unsigned x = (dot & 1u) * 2, y = (dot >> 1u) * 2;
+      braille.coverage[y * 4 + x] = 180;
+      braille.coverage[y * 4 + x + 1] = 240;
+      braille.coverage[(y + 1) * 4 + x] = 95;
+      braille.coverage[(y + 1) * 4 + x + 1] = 165;
+    }
+    masks.push_back(braille);
+  }
+  return AdaptiveGlyphAtlas(std::move(masks));
+}
+
+void TestModeAndWidthContracts() {
+  GlyphMode mode = GlyphMode::HalfBlock;
+  for (const auto name : {"adaptive-ui", "adaptive-detail", "adaptive-motion"}) {
+    Expect(TryParseGlyphMode(name, &mode) && IsAdaptiveGlyphMode(mode), "adaptive mode parser");
+    Expect(GlyphModeName(mode).ends_with("-v1"), "changed semantics have versioned identity");
+  }
+  Expect(!TryParseGlyphMode("adaptive-mystery", &mode) && mode == GlyphMode::AdaptiveMotion,
+         "invalid parser preserves existing mode");
+  const auto& fallback = AdaptiveFallbackAtlas();
+  Expect(fallback.masks().size() == 30, "explicit geometric fallback mask count");
+  for (const auto& mask : fallback.masks())
+    Expect(AdaptiveFamily(mask.glyph) == AdaptiveGlyphFamily::Flat ||
+           AdaptiveFamily(mask.glyph) == AdaptiveGlyphFamily::Block, "unknown-font fallback is blocks only");
+  Expect(fallback.Find(U'/') == nullptr && fallback.Find(0x2801) == nullptr,
+         "no guessed printable or Braille font masks");
+  for (char32_t bad : {char32_t{0}, char32_t{9}, char32_t{27}, char32_t{127},
+                      char32_t{0x301}, char32_t{0x4e00}, char32_t{0x1f600}, char32_t{0x110000}}) {
+    auto masks = std::vector<GlyphMask>{*fallback.Find(U' '), *fallback.Find(0x2580)};
+    masks[1].glyph = bad;
+    bool rejected = false;
+    try { const AdaptiveGlyphAtlas invalid(std::move(masks)); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    Expect(rejected, "controls, combining, wide, emoji and invalid scalars rejected");
+  }
+  auto masks = fallback.masks();
+  std::reverse(masks.begin(), masks.end());
+  const AdaptiveGlyphAtlas reordered(masks);
+  Expect(reordered.fingerprint() == fallback.fingerprint(), "calibration input ordering is canonical");
+  masks[1].coverage[0] ^= 1;
+  const AdaptiveGlyphAtlas altered(masks);
+  Expect(altered.fingerprint() != fallback.fingerprint(), "coverage change alters calibration identity");
+  masks = fallback.masks(); masks.push_back(masks.back());
+  bool rejected = false;
+  try { const AdaptiveGlyphAtlas duplicate(std::move(masks)); }
+  catch (const std::invalid_argument&) { rejected = true; }
+  Expect(rejected, "duplicate glyph calibration rejected");
+}
+
+void TestGeometricMaskOracle() {
+  const auto& atlas = AdaptiveFallbackAtlas();
+  // Explicit independent Unicode quadrant occupancy oracle.
+  constexpr std::array<char32_t, 16> glyphs{
+      U' ', 0x2598, 0x259d, 0x2580, 0x2596, 0x258c, 0x259e, 0x259b,
+      0x2597, 0x259a, 0x2590, 0x259c, 0x2584, 0x2599, 0x259f, 0x2588};
+  for (unsigned occupancy = 0; occupancy < glyphs.size(); ++occupancy) {
+    const auto* mask = atlas.Find(glyphs[occupancy]);
+    Expect(mask != nullptr, "every quadrant is present in geometric fallback");
+    for (unsigned y = 0; y < 8; ++y) for (unsigned x = 0; x < 4; ++x) {
+      const unsigned q = (y / 4) * 2 + x / 2;
+      Expect(mask->coverage[y * 4 + x] == ((occupancy & (1u << q)) ? 255 : 0),
+             "geometric quadrant agrees with independent occupancy oracle");
+    }
+  }
+  ModeQuantizer colors(ColorMode::TrueColor);
+  for (const auto& mask : atlas.masks()) {
+    const auto source = Painted(mask);
+    const auto cell = atlas.Fit(source, colors, AdaptiveStyle::Detail, 2);
+    Expect(ReconstructionError(source, cell, atlas) <= 32,
+           "fractional and quadrant block sources reconstruct within one code value");
+  }
+}
+
+void TestMeasuredFamiliesAndBudgets() {
+  const auto atlas = TestAtlas();
+  ModeQuantizer colors(ColorMode::TrueColor);
+  for (const auto glyph : {U'/', U'\\', U'|', U'#', char32_t{0x2801}, char32_t{0x28b6}}) {
+    const auto source = Painted(*atlas.Find(glyph));
+    const auto cell = atlas.Fit(source, colors, AdaptiveStyle::Detail, 2);
+    const auto calibrated_error = ReconstructionError(source, cell, atlas);
+    const auto fallback_cell = AdaptiveFallbackAtlas().Fit(source, colors, AdaptiveStyle::Detail, 2);
+    const auto fallback_error = ReconstructionError(source, fallback_cell, AdaptiveFallbackAtlas());
+    Expect(cell.glyph == glyph, "measured printable/Braille structure chosen from pixels");
+    Expect(calibrated_error < 100 && calibrated_error * 20 < fallback_error,
+           "actual calibrated coverage improves matched thin-stroke reconstruction");
+  }
+  std::uint32_t random = 0x839d621bu;
+  for (auto style : {AdaptiveStyle::Ui, AdaptiveStyle::Detail, AdaptiveStyle::Motion}) {
+    for (unsigned quality = 0; quality <= 2; ++quality) {
+      for (int trial = 0; trial < 24; ++trial) {
+        std::array<Rgb8, kAtlasSamples> samples{};
+        for (auto& p : samples) {
+          const auto next = [&] { random = random * 1664525u + 1013904223u; return static_cast<std::uint8_t>(random >> 24); };
+          p = {next(), next(), next()};
+        }
+        AdaptiveFitStats stats;
+        const auto cell = atlas.Fit(samples, colors, style, quality, &stats);
+        const auto budget = AdaptiveBudget(style, quality);
+        Expect(stats.block_candidates <= budget.blocks && stats.braille_candidates <= budget.braille &&
+               stats.printable_candidates <= budget.printable && stats.candidate_masks <= budget.total() &&
+               stats.candidate_masks <= kMaxAdaptiveCandidates && stats.scored_masks == stats.candidate_masks,
+               "each adaptive family obeys its bounded candidate budget");
+        Expect(atlas.Find(cell.glyph) && IsAdaptiveSingleCellGlyph(cell.glyph), "emitted glyph belongs to calibrated one-cell set");
+        Expect(cell == atlas.Fit(samples, colors, style, quality), "candidate selection deterministic");
+      }
+    }
+  }
+}
+
+void TestSaturatedEndpointFit() {
+  GlyphMask blank, soft;
+  soft.glyph = U'/';
+  std::array<Rgb8, kAtlasSamples> samples{};
+  for (int y = 0; y < 8; ++y) for (int x = 0; x < 4; ++x) {
+    const auto i = static_cast<std::size_t>(y * 4 + x);
+    soft.coverage[i] = static_cast<std::uint8_t>(y * 16);
+    const auto value = static_cast<std::uint8_t>(std::lround(40 + 320.0 * soft.coverage[i] / 255.0));
+    samples[i] = {value, value, value};
+  }
+  const AdaptiveGlyphAtlas atlas({blank, soft});
+  ModeQuantizer colors(ColorMode::TrueColor);
+  const auto cell = atlas.Fit(samples, colors, AdaptiveStyle::Detail, 2);
+  const TerminalCell naive{U'/', TerminalColor::Rgb({255, 255, 255}), TerminalColor::Rgb({40, 40, 40})};
+  Expect(cell.glyph == U'/', "soft mask fit remains structural");
+  Expect(cell.background.rgb.r > 40 && cell.foreground.rgb.r == 255, "boundary optimum adjusts the unsaturated endpoint");
+  Expect(ReconstructionError(samples, cell, atlas) * 2 < ReconstructionError(samples, naive, atlas),
+         "constrained endpoint fit improves over independently clipped regression");
+}
+
+void TestIndependentSourceCellMapping() {
+  const auto atlas = TestAtlas();
+  constexpr int width = 12, height = 16;
+  std::vector<std::uint8_t> bytes(static_cast<std::size_t>(width * height * 4));
+  constexpr std::array<char32_t, 6> glyphs{U'/', 0x2580, 0x2801, 0x2582, U'\\', 0x259a};
+  std::array<std::array<Rgb8, kAtlasSamples>, 6> sources{};
+  for (int row = 0; row < 2; ++row) for (int col = 0; col < 3; ++col) {
+    const int c = row * 3 + col;
+    sources[c] = Painted(*atlas.Find(glyphs[c]));
+    for (int y = 0; y < 8; ++y) for (int x = 0; x < 4; ++x) {
+      const auto p = sources[c][static_cast<std::size_t>(y * 4 + x)];
+      const auto i = static_cast<std::size_t>(((row * 8 + y) * width + col * 4 + x) * 4);
+      bytes[i] = p.r; bytes[i + 1] = p.g; bytes[i + 2] = p.b; bytes[i + 3] = 255;
+    }
+  }
+  const ImageBuffer image(width, height, std::move(bytes));
+  const auto transform = ViewportTransform::Create({3, 3, 1, width, height, 0.5, FitMode::Stretch});
+  RenderConfig config;
+  config.filter = SamplingFilter::Nearest;
+  config.adaptive_atlas = &atlas;
+  config.adaptive_quality = 2;
+  ModeQuantizer colors(ColorMode::TrueColor);
+  for (auto mode : {GlyphMode::AdaptiveUi, GlyphMode::AdaptiveDetail, GlyphMode::AdaptiveMotion}) {
+    const auto frame = RenderGlyphs(image.view(), transform, mode, config);
+    for (int col = 0; col < 3; ++col) Expect(frame.at(col, 0).glyph == U' ', "reserved row remains background");
+    for (int row = 0; row < 2; ++row) for (int col = 0; col < 3; ++col)
+      Expect(frame.at(col, row + 1) == atlas.Fit(sources[row * 3 + col], colors, AdaptiveStyleForMode(mode), 2),
+             "authoritative viewport sampling agrees with independently sliced source cells");
+  }
+}
+
+void TestJitterAndNoHistory() {
+  ModeQuantizer colors(ColorMode::TrueColor);
+  const auto transform = ViewportTransform::Create({1, 1, 0, 4, 8, 0.5, FitMode::Stretch});
+  char32_t previous_legacy = 0, previous_adaptive = 0;
+  std::uint32_t random = 0x84d3571au;
+  for (int frame = 0; frame < 32; ++frame) {
+    std::array<Rgb8, kAtlasSamples> samples{};
+    for (auto& p : samples) {
+      random = random * 1664525u + 1013904223u;
+      const auto v = static_cast<std::uint8_t>(127u + ((random >> 24) % 3u));
+      p = {v, v, v};
+    }
+    const auto image = Image(samples);
+    const auto legacy = RenderGlyphs(image.view(), transform, GlyphMode::Braille).at(0, 0);
+    const auto adaptive = AdaptiveFallbackAtlas().Fit(samples, colors, AdaptiveStyle::Motion);
+    if (frame) {
+      legacy_jitter_switches += legacy.glyph != previous_legacy;
+      adaptive_jitter_switches += adaptive.glyph != previous_adaptive;
+    }
+    previous_legacy = legacy.glyph; previous_adaptive = adaptive.glyph;
+    Expect(adaptive.glyph == U' ', "bounded one-LSB flat noise cannot introduce motion glyphs");
+  }
+  Expect(legacy_jitter_switches > 0 && adaptive_jitter_switches == 0, "jitter fixture measures fewer switches without smoothing");
+
+  const auto atlas = TestAtlas();
+  auto pixels = Painted(*atlas.Find(U'/'));
+  const auto before = atlas.Fit(pixels, colors, AdaptiveStyle::Ui);
+  for (int i = 0; i < 16; ++i) {
+    auto unrelated = pixels;
+    std::rotate(unrelated.begin(), unrelated.begin() + (i + 1), unrelated.end());
+    (void)atlas.Fit(unrelated, colors, AdaptiveStyle::Ui);
+  }
+  Expect(atlas.Fit(pixels, colors, AdaptiveStyle::Ui) == before, "intervening motion cannot smear or alter later source identity");
+}
+
+void TestIncrementalSourceChanges() {
+  const auto atlas = TestAtlas();
+  constexpr int width = 83, height = 71;
+  constexpr std::size_t stride = width * 4 + 20;
+  std::vector<std::uint8_t> bytes(stride * height, 0x5a);
+  std::uint32_t random = 0x4f721fc1u;
+  for (int y = 0; y < height; ++y) for (int x = 0; x < width; ++x) {
+    const auto i = static_cast<std::size_t>(y) * stride + x * 4u;
+    random = random * 1664525u + 1013904223u;
+    bytes[i] = static_cast<std::uint8_t>(random >> 24);
+    bytes[i + 1] = static_cast<std::uint8_t>((x * 17 + y * 3) & 255);
+    bytes[i + 2] = static_cast<std::uint8_t>((x * 7 + y * 19) & 255);
+    bytes[i + 3] = static_cast<std::uint8_t>((x % 13) ? 255 : 117);
+  }
+  const ImageView view{bytes.data(), width, height, stride, PixelFormat::BGRA8};
+  ModeQuantizer rgb(ColorMode::Rgb1024), indexed(ColorMode::Indexed16);
+  for (auto mode : {GlyphMode::AdaptiveUi, GlyphMode::AdaptiveDetail, GlyphMode::AdaptiveMotion}) {
+    for (auto filter : {SamplingFilter::Nearest, SamplingFilter::BoxAverage, SamplingFilter::LinearBox}) {
+      for (double aspect : {0.37, 0.5, 0.83}) {
+        const auto transform = ViewportTransform::Create({19, 13, 1, width, height, aspect, FitMode::Contain});
+        IncrementalGlyphRenderer cache;
+        RenderConfig config;
+        config.filter = filter; config.alpha_background = {13, 29, 43};
+        config.adaptive_atlas = &atlas;
+        for (unsigned frame = 0; frame < 8; ++frame) {
+          // Tile boundaries, alpha, padding, indexed representation, calibration
+          // removal, quality, and multiple coalesced mutations all vary.
+          if (frame == 1) bytes[31 * stride + 31 * 4 + 1] ^= 127;
+          if (frame == 2) bytes[32 * stride + 32 * 4 + 3] ^= 255;
+          if (frame == 3) { bytes[7 * stride + 4] ^= 63; bytes[64 * stride + 64 * 4] ^= 240; }
+          if (frame == 4) config.quantizer = &rgb;
+          if (frame == 5) { config.adaptive_atlas = nullptr; config.adaptive_quality = 0; }
+          if (frame == 6) { config.quantizer = &indexed; config.adaptive_quality = 2; }
+          if (frame == 7) bytes[width * 4] ^= 255; // padding only
+          const auto full = RenderGlyphs(view, transform, mode, config);
+          Expect(cache.Render(view, transform, mode, config) == full, "incremental equals full for source/config transitions");
+          ++equality_frames;
+          Expect(cache.Render(view, transform, mode, config) == full && cache.stats().reused_cells == full.size(),
+                 "identical source reuses every cell under declared adaptive semantics");
+          ++equality_frames;
+        }
+      }
+    }
+  }
+  const auto transform = ViewportTransform::Create({19, 13, 1, width, height, 0.5, FitMode::Contain});
+  IncrementalGlyphRenderer cache;
+  RenderConfig config; config.adaptive_atlas = &atlas;
+  const auto first = cache.Render(view, transform, GlyphMode::AdaptiveUi, config);
+  auto altered_masks = atlas.masks();
+  altered_masks[1].coverage[0] ^= 63;
+  AdaptiveGlyphAtlas altered(std::move(altered_masks)); config.adaptive_atlas = &altered;
+  Expect(cache.Render(view, transform, GlyphMode::AdaptiveUi, config) == RenderGlyphs(view, transform, GlyphMode::AdaptiveUi, config) &&
+         cache.stats().full_render, "same-sized changed calibration invalidates cached cells");
+  config.adaptive_quality = 3;
+  bool rejected = false;
+  try { (void)cache.Render(view, transform, GlyphMode::AdaptiveUi, config); }
+  catch (const std::invalid_argument&) { rejected = true; }
+  Expect(rejected, "invalid adaptive quality cannot publish a cache state");
+  config.adaptive_quality = 1; config.adaptive_atlas = &atlas;
+  Expect(cache.Render(view, transform, GlyphMode::AdaptiveUi, config) == first, "valid cache recovery after rejected settings");
+}
+
+}  // namespace
+
+int main() {
+  try {
+    TestModeAndWidthContracts();
+    TestGeometricMaskOracle();
+    TestMeasuredFamiliesAndBudgets();
+    TestSaturatedEndpointFit();
+    TestIndependentSourceCellMapping();
+    TestJitterAndNoHistory();
+    TestIncrementalSourceChanges();
+    std::cout << "{\"suite\":\"adaptive-glyph-v1\",\"passed\":true,\"assertions\":" << checks
+              << ",\"full_reference_equalities\":" << equality_frames
+              << ",\"flat_jitter_legacy_glyph_switches\":" << legacy_jitter_switches
+              << ",\"flat_jitter_adaptive_glyph_switches\":" << adaptive_jitter_switches << "}\n";
+  } catch (const std::exception& error) {
+    std::cerr << "adaptive glyph test failed after " << checks << " assertions: " << error.what() << '\n';
+    return 1;
+  }
+}

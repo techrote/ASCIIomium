@@ -29,8 +29,13 @@ struct Surface {
   Surface& operator=(const Surface&)=delete;
 };
 void Require(bool ok,const char* message) { if(!ok) throw std::runtime_error(message); }
-}
-WindowsGlyphAtlas CaptureWindowsGlyphAtlas(std::string_view face) {
+struct CapturedMasks {
+  std::vector<render::GlyphMask> masks;
+  std::string face;
+  int width = 0, height = 0;
+  unsigned requested = 0, missing = 0, rejected_width = 0;
+};
+CapturedMasks CaptureFontMasks(std::string_view face, bool adaptive) {
   if(face.empty() || face.size()>=LF_FACESIZE ||
       std::any_of(face.begin(),face.end(),[](unsigned char c){return c<32 || c>126;}))
     throw std::invalid_argument("atlas font must be 1..31 printable ASCII characters");
@@ -73,13 +78,22 @@ WindowsGlyphAtlas CaptureWindowsGlyphAtlas(std::string_view face) {
       "cannot configure atlas rasterizer");
   auto* pixels=static_cast<const std::uint8_t*>(raw);
   std::vector<render::GlyphMask> masks;
-  for(wchar_t glyph=32;glyph<=126;++glyph) {
+  std::vector<wchar_t> glyphs;
+  for (wchar_t glyph = 32; glyph <= 126; ++glyph) glyphs.push_back(glyph);
+  if (adaptive) {
+    for (wchar_t glyph = 0x2580; glyph <= 0x259f; ++glyph)
+      if (render::IsAdaptiveSingleCellGlyph(static_cast<char32_t>(glyph))) glyphs.push_back(glyph);
+    for (wchar_t glyph = 0x2801; glyph <= 0x28ff; ++glyph) glyphs.push_back(glyph);
+  }
+  unsigned missing = 0, rejected_width = 0;
+  for(const auto glyph : glyphs) {
     WORD index=0xffff;
     Require(GetGlyphIndicesW(surface.dc,&glyph,1,&index,GGI_MARK_NONEXISTING_GLYPHS)!=GDI_ERROR,
             "cannot query atlas glyph index");
-    if(index==0xffff) continue;
+    if(index==0xffff) { ++missing; continue; }
     SIZE advance{};
     Require(GetTextExtentPoint32W(surface.dc,&glyph,1,&advance)!=FALSE,"cannot measure atlas glyph");
+    if (adaptive && advance.cx != width) { ++rejected_width; continue; }
     Require(advance.cx==width,"atlas requires fixed-width ASCII font");
     std::memset(raw,0,static_cast<std::size_t>(width)*height*4u);
     Require(TextOutW(surface.dc,0,0,&glyph,1)!=FALSE && GdiFlush()!=FALSE,"atlas glyph rasterization failed");
@@ -100,6 +114,17 @@ WindowsGlyphAtlas CaptureWindowsGlyphAtlas(std::string_view face) {
     }
     masks.push_back(m);
   }
-  return {render::GlyphAtlas(std::move(masks)),std::string(face),width,height};
+  return {std::move(masks),std::string(face),width,height,
+          static_cast<unsigned>(glyphs.size()),missing,rejected_width};
+}
+}  // namespace
+WindowsGlyphAtlas CaptureWindowsGlyphAtlas(std::string_view face) {
+  auto captured = CaptureFontMasks(face, false);
+  return {render::GlyphAtlas(std::move(captured.masks)),std::move(captured.face),captured.width,captured.height};
+}
+WindowsAdaptiveGlyphAtlas CaptureWindowsAdaptiveGlyphAtlas(std::string_view face) {
+  auto captured = CaptureFontMasks(face, true);
+  return {render::AdaptiveGlyphAtlas(std::move(captured.masks)),std::move(captured.face),
+          captured.width,captured.height,captured.requested,captured.missing,captured.rejected_width};
 }
 }  // namespace asciiomium

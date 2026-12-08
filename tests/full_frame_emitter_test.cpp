@@ -1,4 +1,9 @@
 #include <iostream>
+#include <limits>
+#include <locale>
+#include <optional>
+#include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -146,6 +151,91 @@ void TestRepresentative160x50ByteCount() {
             << '\n';
 }
 
+// Independent stream-formatted historical protocol, deliberately not built
+// from the optimized sequence helpers.
+std::string HistoricalStreamReference(const asciiomium::render::TerminalFrame& frame) {
+  using asciiomium::render::TerminalColor;
+  std::ostringstream output;
+  std::optional<TerminalColor> foreground, background;
+  const auto color = [&](const TerminalColor& value, bool front) {
+    output << "\x1b[" << (front ? 38 : 48);
+    if (value.is_indexed()) output << ";5;" << static_cast<unsigned>(value.index);
+    else output << ";2;" << static_cast<unsigned>(value.rgb.r) << ';'
+                << static_cast<unsigned>(value.rgb.g) << ';'
+                << static_cast<unsigned>(value.rgb.b);
+    output << 'm';
+  };
+  for (int row = 0; row < frame.rows(); ++row) {
+    if (row == 0) output << "\x1b[H";
+    else output << "\x1b[" << row + 1 << ";1H";
+    for (int column = 0; column < frame.columns(); ++column) {
+      const auto& cell = frame.at(column, row);
+      if (!foreground || *foreground != cell.foreground) {
+        color(cell.foreground, true);
+        foreground = cell.foreground;
+      }
+      if (!background || *background != cell.background) {
+        color(cell.background, false);
+        background = cell.background;
+      }
+      output << asciiomium::terminal::EncodeUtf8(cell.glyph);
+    }
+  }
+  output << "\x1b[H\x1b[0m";
+  return output.str();
+}
+
+void TestExactLegacySequenceBytes() {
+  using namespace asciiomium::terminal;
+  using namespace asciiomium::render;
+  std::mt19937 random(0x003B17u);
+  constexpr char32_t glyphs[]{U' ', U'A', U'\u00E9', U'\u2580', U'\u259A', U'\u28FF'};
+  for (int trial = 0; trial < 100; ++trial) {
+    const int columns = 1 + static_cast<int>(random() % 65);
+    const int rows = 1 + static_cast<int>(random() % 30);
+    std::vector<TerminalCell> cells;
+    const auto next_color = [&]() {
+      const Rgb8 rgb{static_cast<std::uint8_t>(random()),
+                     static_cast<std::uint8_t>(random()),
+                     static_cast<std::uint8_t>(random())};
+      return random() % 2 ? TerminalColor::Rgb(rgb)
+                          : TerminalColor::Indexed(static_cast<std::uint8_t>(random()), rgb);
+    };
+    for (int i = 0; i < columns * rows; ++i)
+      cells.push_back({glyphs[random() % std::size(glyphs)], next_color(), next_color()});
+    const TerminalFrame frame(columns, rows, std::move(cells));
+    Require(SerializeFullFrame(frame).bytes == HistoricalStreamReference(frame),
+            "optimized complete frame is byte-identical to historical stream protocol");
+  }
+  for (unsigned value = 0; value <= 255; ++value) {
+    const auto byte = static_cast<unsigned char>(value);
+    std::ostringstream foreground, background, indexed_front, indexed_back;
+    foreground << "\x1b[38;2;" << value << ";17;" << 255 - value << 'm';
+    background << "\x1b[48;2;" << value << ";17;" << 255 - value << 'm';
+    indexed_front << "\x1b[38;5;" << value << 'm';
+    indexed_back << "\x1b[48;5;" << value << 'm';
+    Require(BuildRgbForeground(byte, 17, static_cast<unsigned char>(255 - value)) == foreground.str(),
+            "RGB foreground retains all byte values");
+    Require(BuildRgbBackground(byte, 17, static_cast<unsigned char>(255 - value)) == background.str(),
+            "RGB background retains all byte values");
+    Require(BuildIndexedForeground(byte) == indexed_front.str() &&
+                BuildIndexedBackground(byte) == indexed_back.str(),
+            "all 256 indexed colours retain exact bytes");
+  }
+  Require(BuildCursorPosition(std::numeric_limits<int>::min(), -7) == "\x1b[1;1H",
+          "cursor coordinates retain lower-bound clamping");
+  Require(BuildCursorPosition(std::numeric_limits<int>::max(), 1234) == "\x1b[2147483647;1234H",
+          "cursor coordinate formatter retains maximum integer");
+  struct Grouped : std::numpunct<char> {
+    char do_thousands_sep() const override { return ','; }
+    std::string do_grouping() const override { return "\3"; }
+  };
+  const auto previous_locale = std::locale();
+  std::locale::global(std::locale(previous_locale, new Grouped));
+  const auto locale_bytes = BuildCursorPosition(1000, 2000);
+  std::locale::global(previous_locale);
+  Require(locale_bytes == "\x1b[1000;2000H", "VT numbers cannot inherit locale separators");
+}
 }  // namespace
 
 int main() {
@@ -154,6 +244,7 @@ int main() {
   TestRowsTransitionsAndLastColumnSafety();
   TestDebugEscaping();
   TestRepresentative160x50ByteCount();
+  TestExactLegacySequenceBytes();
 
   if (failures != 0) {
     std::cerr << failures << " full-frame emitter assertion(s) failed\n";

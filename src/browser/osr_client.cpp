@@ -206,6 +206,7 @@ bool OsrClient::OnConsoleMessage(CefRefPtr<CefBrowser>,
 }
 
 bool OsrClient::Resize(int width, int height) {
+  if (closing_ || callback_failed()) return false;
   const int next_width = std::max(1, width);
   const int next_height = std::max(1, height);
   const int previous_width = width_.load(std::memory_order_relaxed);
@@ -224,14 +225,14 @@ bool OsrClient::Resize(int width, int height) {
 }
 
 void OsrClient::SetFocus(bool focused) {
-  if (browser_) {
+  if (browser_ && !closing_ && !callback_failed()) {
     browser_->GetHost()->SetFocus(focused);
   }
 }
 
 std::size_t OsrClient::SendKeyEvents(
     const std::vector<CefKeyEvent>& events) {
-  if (!browser_) {
+  if (!browser_ || closing_ || callback_failed()) {
     return 0;
   }
   for (const auto& event : events) {
@@ -241,14 +242,14 @@ std::size_t OsrClient::SendKeyEvents(
 }
 
 bool OsrClient::SendPointerEvent(const CefPointerDispatch& dispatch) {
-  if (!browser_) {
+  if (!browser_ || closing_ || callback_failed()) {
     return false;
   }
 
   auto host = browser_->GetHost();
   switch (dispatch.kind) {
     case CefPointerDispatchKind::Move:
-      host->SendMouseMoveEvent(dispatch.event, false);
+      host->SendMouseMoveEvent(dispatch.event, dispatch.mouse_leave);
       return true;
 
     case CefPointerDispatchKind::Click: {
@@ -304,7 +305,7 @@ std::string OsrClient::LatestFixtureObservation() const {
 }
 
 bool OsrClient::ExecuteMainFrameJavaScript(std::string_view code) {
-  if (!browser_) {
+  if (!browser_ || closing_ || callback_failed()) {
     return false;
   }
   const auto frame = browser_->GetMainFrame();
@@ -343,7 +344,7 @@ void OsrClient::Notice(std::string_view message) noexcept {
 }
 
 bool OsrClient::Navigate(const BrowserCommand& command) {
-  if (!browser_ || closing_) return false;
+  if (!browser_ || closing_ || callback_failed()) return false;
   switch (command.action) {
     case BrowserAction::Open:
       if (!IsAllowedNavigation(command.argument)) return false;
@@ -356,7 +357,7 @@ bool OsrClient::Navigate(const BrowserCommand& command) {
     case BrowserAction::HardReload: browser_->ReloadIgnoreCache(); break;
     case BrowserAction::Stop: browser_->StopLoad(); break;
     case BrowserAction::Help:
-      Notice("open/back/forward/reload | find/next/prev/clear | zoom-in/out/reset | copy/cut/paste/select-all | --help");
+      Notice("open/back/forward/reload | find/next/prev/clear | zoom-in/out/reset | copy/cut/paste/select-all/undo/redo | render | perf");
       break;
     case BrowserAction::Find:
     case BrowserAction::FindNext:
@@ -432,7 +433,9 @@ bool OsrClient::Navigate(const BrowserCommand& command) {
     case BrowserAction::Copy:
     case BrowserAction::Cut:
     case BrowserAction::Paste:
-    case BrowserAction::SelectAll: {
+    case BrowserAction::SelectAll:
+    case BrowserAction::Undo:
+    case BrowserAction::Redo: {
       // Explicit user command only. Let CEF perform normal focused-frame
       // editing operations; do not read the clipboard or change permissions.
       const auto frame = browser_->GetFocusedFrame();
@@ -442,6 +445,8 @@ bool OsrClient::Navigate(const BrowserCommand& command) {
         case BrowserAction::Cut: frame->Cut(); break;
         case BrowserAction::Paste: frame->Paste(); break;
         case BrowserAction::SelectAll: frame->SelectAll(); break;
+        case BrowserAction::Undo: frame->Undo(); break;
+        case BrowserAction::Redo: frame->Redo(); break;
         default: break;
       }
       {

@@ -4,6 +4,7 @@
 #include <string_view>
 
 #include "geometry/viewport_transform.h"
+#include "render/adaptive_glyphs.h"
 #include "render/color_quantizer.h"
 #include "render/glyph_atlas.h"
 #include "render/render_types.h"
@@ -42,15 +43,23 @@ struct RenderConfig {
   const ColorQuantizer* quantizer = nullptr;
   const GlyphAtlas* atlas = nullptr;  // required only by GlyphMode::Atlas
   unsigned dither_strength = 0;      // 0..32, ordered encoded-RGB offset
+  // Null selects the explicitly uncalibrated geometric-block fallback.
+  const AdaptiveGlyphAtlas* adaptive_atlas = nullptr;
+  unsigned adaptive_quality = 1;     // 0..2, bounded candidate search
 };
 
 // Optional pixel-derived glyph encoders. HalfBlock always delegates to the
 // existing reference renderer. Quadrant and Braille use ideal binary coverage
 // masks, not an assumed Windows Terminal font atlas.
-enum class GlyphMode { HalfBlock, Quadrant, Braille, Atlas };
+enum class GlyphMode {
+  HalfBlock, Quadrant, Braille, Atlas,
+  AdaptiveUi, AdaptiveDetail, AdaptiveMotion,
+};
 
 [[nodiscard]] std::string_view GlyphModeName(GlyphMode mode) noexcept;
 [[nodiscard]] bool TryParseGlyphMode(std::string_view text, GlyphMode* mode) noexcept;
+[[nodiscard]] bool IsAdaptiveGlyphMode(GlyphMode mode) noexcept;
+[[nodiscard]] AdaptiveStyle AdaptiveStyleForMode(GlyphMode mode) noexcept;
 
 // Row-major mask of foreground subregions in an ideal 2x2 or 2x4 lattice.
 // Returns -1 for a glyph not represented by this lattice.
@@ -92,8 +101,10 @@ class IncrementalGlyphRenderer {
   SamplingFilter filter_ = SamplingFilter::BoxAverage;
   Rgb8 background_{};
   unsigned dither_strength_ = 0;
+  unsigned adaptive_quality_ = 1;
   bool perceptual_ = false;
   std::vector<GlyphMask> atlas_masks_;
+  std::vector<GlyphMask> adaptive_masks_;
   IncrementalRenderStats stats_{};
 };
 

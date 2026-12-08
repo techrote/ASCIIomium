@@ -37,8 +37,9 @@ TerminalFrame Replace(const TerminalFrame& frame, std::size_t index, TerminalCel
 
 DifferentialPlan Verify(const TerminalFrame* previous, const TerminalFrame& current,
                         terminal_replay::Screen* actual, bool force = false,
-                        int screen_columns = 0, int screen_rows = 0) {
-  const auto plan = PlanDifferentialFrame(previous, current, force);
+                        int screen_columns = 0, int screen_rows = 0,
+                        DifferentialEncoding encoding = DifferentialEncoding::Reference) {
+  const auto plan = PlanDifferentialFrame(previous, current, force, encoding);
   const auto emission = SerializeDifferentialFrame(current, plan);
   Require(plan.estimated_bytes == emission.bytes.size(), "cost estimate differs from real bytes");
   Require(plan.written_cells == emission.written_cells, "written cell count mismatch");
@@ -49,12 +50,103 @@ DifferentialPlan Verify(const TerminalFrame* previous, const TerminalFrame& curr
   Require(actual->cells() == expected.cells(), "delta logical display differs from full-frame oracle");
   Require(actual->neutral(), "non-neutral cursor/SGR/pending wrap after delta");
   Require(actual->scrolls() == 0, "emitter accidentally scrolled terminal");
-  if (plan.full_reconstruction) {
+  if (plan.full_reconstruction && encoding == DifferentialEncoding::Reference) {
     Require(emission.bytes == std::string(kResetSgr) + kClearScreen +
                                   SerializeFullFrame(current).bytes,
             "full reconstruction differs from unchanged reference emitter");
   }
   return plan;
+}
+
+DifferentialPlan VerifyCompact(const TerminalFrame* previous, const TerminalFrame& current,
+                               terminal_replay::Screen* actual, bool force = false,
+                               int screen_columns = 0, int screen_rows = 0) {
+  const auto compact = Verify(previous, current, actual, force, screen_columns,
+                              screen_rows, DifferentialEncoding::Compact);
+  const auto reference = PlanDifferentialFrame(previous, current, force);
+  Require(compact.estimated_bytes <= reference.estimated_bytes,
+          "compact stream must not exceed reference bytes on paired frame");
+  return compact;
+}
+
+void TestCompactEdgesAndFamilies() {
+  auto previous = Uniform(20, 5);
+  terminal_replay::Screen screen(20, 5);
+  const auto initial = VerifyCompact(nullptr, previous, &screen);
+  const auto bytes = SerializeDifferentialFrame(previous, initial).bytes;
+  Require(bytes.find("\x1b[E") != std::string::npos,
+          "compact rows use explicit no-scroll CNL after pending wrap");
+  Require(bytes.find(";48;2;") != std::string::npos,
+          "foreground/background parameters share one SGR");
+  auto cells = previous.cells();
+  cells[1].glyph = U'X';
+  cells[10].glyph = U'Y';
+  cells[19].glyph = U'Z';
+  cells[20].glyph = U'A';
+  cells[99].glyph = U'B';
+  auto current = TerminalFrame(20, 5, cells);
+  const auto delta = VerifyCompact(&previous, current, &screen);
+  const auto delta_bytes = SerializeDifferentialFrame(current, delta).bytes;
+  Require(delta_bytes.find("\x1b[8C") != std::string::npos,
+          "long unchanged same-row gap uses shorter relative forward cursor");
+  previous = std::move(current);
+  for (unsigned index = 0; index < 256; ++index) {
+    cells = previous.cells();
+    auto& cell = cells[index % cells.size()];
+    cell.glyph = static_cast<char32_t>(0x2800 + index);
+    cell.foreground = TerminalColor::Indexed(static_cast<std::uint8_t>(index), XtermPaletteColor(index));
+    cell.background = Rgb(index, 255 - index, index ^ 0x55);
+    current = TerminalFrame(20, 5, cells);
+    VerifyCompact(&previous, current, &screen);
+    previous = std::move(current);
+  }
+  for (char32_t glyph : {char32_t(0x301), char32_t(0x4E00), char32_t(0x1F600),
+                         char32_t(0x200D), char32_t(0xFE0F), char32_t(0xAD),
+                         char32_t(0xD800), char32_t(27), char32_t(0x110000)}) {
+    auto unsupported = Uniform(1, 1, glyph);
+    bool rejected = false;
+    try { (void)PlanDifferentialFrame(&unsupported, unsupported, false, DifferentialEncoding::Compact); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    Require(rejected, "compact width-family assumption is enforced even for unchanged frames");
+  }
+}
+
+void TestCompactRandomTransitionsAndResize() {
+  std::mt19937 random(0xB003C0DEu);
+  constexpr std::array<ColorMode, 5> modes{ColorMode::Indexed16, ColorMode::Indexed256,
+      ColorMode::Rgb512, ColorMode::Rgb1024, ColorMode::TrueColor};
+  auto previous = Uniform(61, 17);
+  terminal_replay::Screen screen(80, 25);
+  VerifyCompact(nullptr, previous, &screen, false, 80, 25);
+  for (int step = 0; step < 1000; ++step) {
+    const int columns = step % 13 == 0 ? 1 + static_cast<int>(random() % 80) : previous.columns();
+    const int rows = step % 13 == 0 ? 1 + static_cast<int>(random() % 25) : previous.rows();
+    auto cells = columns == previous.columns() && rows == previous.rows()
+        ? previous.cells() : Uniform(columns, rows).cells();
+    const ModeQuantizer quantizer(modes[step % modes.size()]);
+    const auto edits = step % 17 == 0 ? cells.size() : 1u + random() % 70;
+    for (std::size_t i = 0; i < edits; ++i) {
+      auto& cell = cells[random() % cells.size()];
+      switch (random() % 4) {
+        case 0: cell.glyph = static_cast<char32_t>(0x20 + random() % 95); break;
+        case 1: cell.glyph = static_cast<char32_t>(0x2580 + random() % 32); break;
+        default: cell.glyph = static_cast<char32_t>(0x2800 + random() % 256); break;
+      }
+      cell.foreground = quantizer.Quantize({static_cast<std::uint8_t>(random()),
+                                          static_cast<std::uint8_t>(random()),
+                                          static_cast<std::uint8_t>(random())});
+      cell.background = quantizer.Quantize({static_cast<std::uint8_t>(random()),
+                                          static_cast<std::uint8_t>(random()),
+                                          static_cast<std::uint8_t>(random())});
+    }
+    auto current = TerminalFrame(columns, rows, std::move(cells));
+    const bool invalidated = step % 29 == 0;
+    if (invalidated) screen.Apply("\x1b[Hcorrupt\x1b[H");
+    VerifyCompact(&previous, current, &screen, invalidated, 80, 25);
+    previous = std::move(current);
+  }
+  const auto identical = VerifyCompact(&previous, previous, &screen, false, 80, 25);
+  Require(identical.runs.empty(), "compact unchanged grid emits zero bytes");
 }
 
 void TestStaticAndChanges() {
@@ -219,7 +311,10 @@ int main() {
     TestGeometryAndCorruption();
     TestRandomTransitionsAndModes();
     TestBoundsAndFailures();
+    TestCompactEdgesAndFamilies();
+    TestCompactRandomTransitionsAndResize();
     std::cout << "differential emitter: independent VT replay, 400 seeded transitions, "
+                 "1000 compact resize transitions, all 256 Braille masks, width negatives, "
                  "all colour modes, geometry, invalidation and byte-cost checks passed\n";
     return 0;
   } catch (const std::exception& error) {

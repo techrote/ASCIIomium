@@ -38,4 +38,13 @@ std::string BuildRgbBackground(unsigned char red,
 std::string BuildIndexedForeground(unsigned char index);
 std::string BuildIndexedBackground(unsigned char index);
 
+// Append exact historical sequences without per-cell streams/temporary strings.
+void AppendCursorPosition(std::string& output, int row, int column);
+void AppendRgbForeground(std::string& output, unsigned char red,
+                         unsigned char green, unsigned char blue);
+void AppendRgbBackground(std::string& output, unsigned char red,
+                         unsigned char green, unsigned char blue);
+void AppendIndexedForeground(std::string& output, unsigned char index);
+void AppendIndexedBackground(std::string& output, unsigned char index);
+
 }  // namespace asciiomium::terminal

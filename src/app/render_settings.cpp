@@ -104,7 +104,8 @@ std::string SerializeRenderSettings(const RenderSettings& s) {
     <<"glyph="<<Glyph(s)<<"\ncolors="<<render::ColorModeName(s.color_mode)<<"\nfilter="<<Filter(s.filter)<<"\nfit="<<geometry::FitModeName(s.fit_mode)<<"\naspect="<<s.cell_aspect<<"\nfps="<<s.fps<<"\npacing="<<(s.deadline_pacing?"deadline":"completion")<<"\nemitter="<<Emitter(s)<<"\nquality="<<s.adaptive_quality<<"\nincremental="<<On(s.incremental_render)<<"\nquantizer="<<(s.perceptual_quantizer?"oklab":"baseline")<<"\ndither="<<s.dither_strength<<"\nfont="<<(s.atlas_font_explicit?s.atlas_font:"auto")<<"\nrepaint-ms="<<s.full_repaint_ms<<'\n'; return out.str();
 }
 bool ParseRenderSettings(std::string_view bytes,RenderSettings* result,std::string* error) {
-  if(!result||!error) return false; error->clear();
+  if(!result||!error) return false;
+  error->clear();
   if(bytes.empty()||bytes.size()>kMaximumSettingsBytes) { *error="Settings file is empty or exceeds 4096 bytes."; return false; }
   for(unsigned char c:bytes) if((c<0x20&&c!='\n'&&c!='\r')||c>0x7e) { *error="Settings require printable ASCII lines."; return false; }
   auto first=bytes.find('\n');
