@@ -47,6 +47,16 @@ def valid_records(live=False):
     return records
 
 
+def valid_records_v2():
+    records = valid_records(True)
+    records[0]["schema"] = "asciiomium-live-vt-v2"
+    for row in records[1:-1]:
+        row.update(settings_generation=0, glyph_encoder="halfblock-u2580",
+                   adaptive_quality=1, cell_aspect=0.5, atlas_fingerprint="",
+                   incremental=False)
+    return records
+
+
 class ReplayQualificationTests(unittest.TestCase):
     def verify(self, records):
         with tempfile.TemporaryDirectory(prefix="asciiomium-vt-negative-") as directory:
@@ -180,6 +190,131 @@ class ReplayQualificationTests(unittest.TestCase):
                     self.reject(records)
         records = valid_records(True)
         del records[2]["force_full"]
+        self.reject(records)
+
+    def test_v2_receipt_and_legacy_shape_preserved(self):
+        records = valid_records_v2()
+        result = self.verify(records)
+        self.assertEqual(result["last_settings_generation"], 0)
+        self.assertEqual(result["encountered_settings_generations"], [0])
+        self.assertEqual(result["encoders"], ["halfblock-u2580"])
+        without_v2 = {key: value for key, value in result.items() if key not in (
+            "last_settings_generation", "encountered_settings_generations", "encoders")}
+        self.assertEqual(without_v2, self.verify(valid_records(True)))
+        # JSON integer and float spellings denote the same numerical aspect.
+        records[1]["cell_aspect"] = 1
+        records[2]["cell_aspect"] = 1.0
+        self.assertEqual(self.verify(records)["frames"], 2)
+        for row in records[1:-1]:
+            row["settings_generation"] = (1 << 64) - 1
+            row["atlas_fingerprint"] = "A" * 16
+        self.assertEqual(self.verify(records)["last_settings_generation"], (1 << 64) - 1)
+
+    def test_v2_mode_font_transitions_and_coalesced_commands(self):
+        states = [
+            (0, "halfblock-u2580", 1, 0.5, "", False, 0x2580, 1),
+            (2, "quadrant-2x2", 1, 0.5, "", False, 0x2596, 1),
+            (7, "adaptive-ui-v1", 1, 0.5, "0123456789abcdef", True, 47, 1),
+            (9, "adaptive-ui-v1", 1, 0.5, "FEDCBA9876543210", True, 92, 1),
+            (12, "adaptive-detail-v1", 2, 0.65, "FEDCBA9876543210", True, 0x28ff, 2),
+            (12, "adaptive-detail-v1", 2, 0.65, "FEDCBA9876543210", True, 0x28ff, 2),
+        ]
+        records = [{"schema": "asciiomium-live-vt-v2"}]
+        previous_generation = None
+        for sequence, state in enumerate(states):
+            generation, encoder, quality, aspect, fingerprint, incremental, glyph, geometry = state
+            payload = b"\x1b[0m\x1b[2J\x1b[H" + COLORS + chr(glyph).encode("utf-8") + RESET
+            row = record(sequence, "A", full("A"))
+            row.pop("delta_vt_hex")
+            changed = generation != previous_generation
+            selected = payload if changed else b""
+            row.update(cells=[[glyph, FG, BG]], full_vt_hex=payload.hex(),
+                       selected_vt_hex=selected.hex(), reference_delta_vt_hex=selected.hex(),
+                       source_generation=3, geometry_generation=geometry, force_full=changed,
+                       settings_generation=generation, glyph_encoder=encoder, adaptive_quality=quality,
+                       cell_aspect=aspect, atlas_fingerprint=fingerprint, incremental=incremental)
+            records.append(row)
+            previous_generation = generation
+        records.append({"complete_frames": len(states)})
+        result = self.verify(records)
+        self.assertEqual(result["frames"], 6)
+        self.assertEqual(result["full_reference_equalities"], 12)
+        self.assertEqual(result["last_source_generation"], 3)
+        self.assertEqual(result["last_geometry_generation"], 2)
+        self.assertEqual(result["last_settings_generation"], 12)
+        self.assertEqual(result["encountered_settings_generations"], [0, 2, 7, 9, 12])
+        self.assertEqual(result["encoders"], [
+            "halfblock-u2580", "quadrant-2x2", "adaptive-ui-v1", "adaptive-detail-v1"])
+        self.assertEqual(result["selected_bytes"], sum(
+            len(bytes.fromhex(row["selected_vt_hex"])) for row in records[1:-1]))
+
+    def test_v2_missing_authority_fields_rejected(self):
+        for field in ("settings_generation", "glyph_encoder", "adaptive_quality",
+                      "cell_aspect", "atlas_fingerprint", "incremental"):
+            for index in (1, 2):
+                records = valid_records_v2()
+                del records[index][field]
+                with self.subTest(field=field, index=index):
+                    self.reject(records)
+
+    def test_v2_invalid_authority_fields_rejected(self):
+        invalid = {
+            "settings_generation": (None, -1, True, 0.0, "0", 1 << 64),
+            "glyph_encoder": (None, 0, [], "", "x" * 65, "bad\nname", "\x7f", "caf\u00e9"),
+            "adaptive_quality": (None, -1, 3, True, 1.0, "1"),
+            "cell_aspect": (None, 0, -0.5, True, "0.5", float("nan"),
+                            float("inf"), -float("inf"), 10 ** 1000),
+            "atlas_fingerprint": (None, 0, False, "0" * 15, "0" * 17, "g" * 16,
+                                  "00000000\n0000000"),
+            "incremental": (None, 0, 1, "true", "false", []),
+        }
+        for field, values in invalid.items():
+            for value in values:
+                records = valid_records_v2()
+                records[1][field] = value
+                with self.subTest(field=field, value=value):
+                    self.reject(records)
+
+    def test_v2_settings_generation_regression_rejected(self):
+        records = valid_records_v2()
+        records[1]["settings_generation"] = 5
+        records[2]["settings_generation"] = 4
+        records[2]["force_full"] = True
+        self.reject(records)
+
+    def test_v2_semantics_cannot_change_at_same_generation(self):
+        changed = {"glyph_encoder": "quadrant-2x2", "adaptive_quality": 2,
+                   "cell_aspect": 0.65, "atlas_fingerprint": "0123456789abcdef",
+                   "incremental": True}
+        for field, value in changed.items():
+            records = valid_records_v2()
+            records[2][field] = value
+            records[2]["force_full"] = True
+            with self.subTest(field=field):
+                self.reject(records)
+
+    def test_v2_new_generation_requires_reconstruction_even_for_same_settings(self):
+        records = valid_records_v2()
+        records[1]["force_full"] = False
+        self.reject(records)
+        records = valid_records_v2()
+        records[2]["settings_generation"] = 123
+        self.reject(records)
+        records[2]["force_full"] = True
+        records[2]["delta_vt_hex"] = full("CB").hex()
+        records[2]["reference_delta_vt_hex"] = full("CB").hex()
+        self.assertEqual(self.verify(records)["encountered_settings_generations"], [0, 123])
+
+    def test_v2_retains_source_geometry_and_footer_gates(self):
+        for field, value in (("source_generation", 2), ("geometry_generation", 0),
+                             ("geometry_generation", 2)):
+            records = valid_records_v2()
+            records[2][field] = value
+            with self.subTest(field=field, value=value):
+                self.reject(records)
+        records = valid_records_v2()
+        self.reject(records[:-1])
+        records[-1]["complete_frames"] = 1
         self.reject(records)
 
     def test_omitted_damage_cannot_pass(self):

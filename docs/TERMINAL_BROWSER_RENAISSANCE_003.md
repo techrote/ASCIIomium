@@ -55,7 +55,7 @@ Before candidate selection, compare existing frozen flat UI, colour ramps and
 raster imagery; motion/scroll; creative Canvas; and the new self-contained
 render-lab small-text/diagram/contrast fixture. Preserve all predecessor fixture
 bytes. Use source viewports 640x360 and 960x540, terminal grids 80x25, 120x40 and
-160x50, including odd/fractional geometry and cell aspects 0.45, 0.5 and 0.6.
+160x50, including odd/fractional geometry and cell aspects 0.4, 0.5 and 0.65.
 
 For performance claims, keep source bytes, viewport, mode, palette, sampling,
 fit, scheduling policy and instrumentation equal unless the changed variable
@@ -82,3 +82,28 @@ achieved FPS and stage percentiles, package inner ZIP hash/inventory and
 independent extraction results. Physical Windows Terminal installed-font
 appearance, scrolling/typing/clipboard, ten restorations, resize and the
 30-minute interactive soak remain separate owner gates.
+
+## Live configuration authority qualification
+
+The controlled command campaign uses the application's existing raw VT input
+decoder and ordinary Ctrl+Alt+O editor, followed by Ctrl+Alt+Q. It selects all
+three adaptive modes, an explicitly measured font, quality and cell-aspect
+changes, full/compact output, a rejected invalid quality, reference defaults,
+current diagnostics, and explicit settings save/reload. Host command bytes must
+be consumed before reaching browser content. Persistence contains rendering
+preferences only.
+
+The optional headless transcript is versioned asciiomium-live-vt-v2. Every
+complete immutable cell frame carries source, geometry and committed settings
+generations, encoder, quality, aspect, actual mask fingerprint and cache policy.
+Independent terminal decoding requires full reconstruction on initial output or
+any geometry/settings generation change. A configuration tuple cannot change
+within one settings generation; source generation may remain unchanged during
+an explicit refresh. The verifier retains support for the previous v1 transcript
+and native VT corpus.
+
+Every incremental frame in this command campaign is compared with a fresh full
+render; adaptive frames use the unpruned fitter. Frame/cell/byte accounting and
+the saved settings are checked independently. These correctness sessions include
+intentional oracle/transcript overhead and are excluded from browser throughput
+claims. The frozen same-policy and scheduling comparisons remain separate.

@@ -233,7 +233,16 @@ void TestEndpointRoundingIdentity() {
     const auto actual = atlas.Fit(source, colors, AdaptiveStyle::Detail, 2);
     const auto reference = atlas.FitReference(source, colors, AdaptiveStyle::Detail, 2);
     Expect(actual == reference, "half-code endpoint rounding must preserve original boundary enumeration");
-    ++endpoint_rounding_equalities;
+    const auto image = Image(source);
+    const auto transform = ViewportTransform::Create({1, 1, 0, 4, 8, 0.5, FitMode::Stretch});
+    RenderConfig config; config.filter = SamplingFilter::Nearest;
+    config.quantizer = &colors; config.adaptive_atlas = &atlas; config.adaptive_quality = 2;
+    const auto frame = RenderGlyphs(image.view(), transform, GlyphMode::AdaptiveDetail, config);
+    config.adaptive_reference = true;
+    Expect(frame.at(0, 0) == actual &&
+           frame == RenderGlyphs(image.view(), transform, GlyphMode::AdaptiveDetail, config),
+           "endpoint-rounding source preserves complete rendered frame against unpruned oracle");
+    endpoint_rounding_equalities += 2;
     if (require_structure)
       Expect(reference.glyph == U'/', "endpoint-rounding control exercises an emitted structured cell");
   };

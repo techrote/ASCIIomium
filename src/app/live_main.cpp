@@ -714,13 +714,32 @@ void WriteVtTranscriptFrame(std::ostream& out, std::uint64_t sequence,
     const asciiomium::render::TerminalFrame& frame,
     const asciiomium::render::TerminalFrame* previous, bool reconstructing,
     std::string_view payload, std::uint64_t source_generation,
-    std::uint64_t geometry_generation) {
+    std::uint64_t geometry_generation, std::uint64_t settings_generation,
+    const Options& options, const asciiomium::render::RenderConfig& config) {
   if (sequence >= 2000) throw std::runtime_error("VT transcript exceeded its explicit 2000-frame bound");
   const auto full = std::string(asciiomium::terminal::kResetSgr) +
       asciiomium::terminal::kClearScreen + asciiomium::terminal::SerializeFullFrame(frame).bytes;
   const auto reference = asciiomium::terminal::SerializeDifferentialFrame(frame,
       asciiomium::terminal::PlanDifferentialFrame(previous, frame, reconstructing));
-  out << "{\"sequence\":" << sequence << ",\"columns\":" << frame.columns()
+  // Fingerprint the immutable masks used for this frame directly. Diagnostic
+  // caches do not own rendering authority after a committed settings change.
+  std::string mask_fingerprint;
+  if (asciiomium::render::IsAdaptiveGlyphMode(options.glyph_mode) ||
+      (options.glyph_mode == asciiomium::render::GlyphMode::Atlas && config.atlas)) {
+    const auto fingerprint = asciiomium::render::IsAdaptiveGlyphMode(options.glyph_mode)
+        ? (config.adaptive_atlas ? *config.adaptive_atlas : asciiomium::render::AdaptiveFallbackAtlas()).fingerprint()
+        : config.atlas->fingerprint();
+    std::ostringstream hash;
+    hash << std::hex << std::setw(16) << std::setfill('0') << fingerprint;
+    mask_fingerprint = hash.str();
+  }
+  out << "{\"sequence\":" << sequence << ",\"settings_generation\":" << settings_generation
+      << ",\"glyph_encoder\":\"" << asciiomium::render::GlyphModeName(options.glyph_mode)
+      << "\",\"adaptive_quality\":" << options.adaptive_quality
+      << ",\"cell_aspect\":" << std::setprecision(17) << options.cell_aspect
+      << ",\"atlas_fingerprint\":\"" << mask_fingerprint
+      << "\",\"incremental\":" << (options.incremental_render ? "true" : "false")
+      << ",\"columns\":" << frame.columns()
       << ",\"rows\":" << frame.rows() << ",\"physical_columns\":" << frame.columns()
       << ",\"physical_rows\":" << frame.rows() << ",\"source_generation\":" << source_generation
       << ",\"geometry_generation\":" << geometry_generation << ",\"force_full\":"
@@ -1453,7 +1472,7 @@ int BrowserProcessMain(Options options, const CefMainArgs& main_args,
     if (!options.vt_transcript.empty()) {
       vt_transcript.open(options.vt_transcript, std::ios::binary);
       if (!vt_transcript) throw std::runtime_error("Unable to open VT transcript");
-      vt_transcript << "{\"schema\":\"asciiomium-live-vt-v1\",\"source\":\"immutable-live-cef-cells\",\"diagnostic_overhead\":true}\n";
+      vt_transcript << "{\"schema\":\"asciiomium-live-vt-v2\",\"source\":\"immutable-live-cef-cells\",\"diagnostic_overhead\":true}\n";
     }
     if (options.terminal_output) {
       asciiomium::terminal::TerminalSessionOptions terminal_options;
@@ -2032,7 +2051,8 @@ int BrowserProcessMain(Options options, const CefMainArgs& main_args,
       if (vt_transcript.is_open()) {
         WriteVtTranscriptFrame(vt_transcript, evidence.vt_transcript_frames, terminal_frame,
             have_terminal_frame ? &last_terminal_frame : nullptr, reconstructing, payload,
-            presentation.presentation_generation, viewport_snapshot.generation);
+            presentation.presentation_generation, viewport_snapshot.generation,
+            evidence.settings_changes, options, render_config);
         ++evidence.vt_transcript_frames;
       }
       last_terminal_frame = std::move(terminal_frame);

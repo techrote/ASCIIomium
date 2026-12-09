@@ -49,6 +49,8 @@ LIVE_CASES = (
     ("motion-consolas", "motion-scroll", "adaptive-motion","Consolas",120,40,0.4,False),
     ("creative-detail", "creative-lab", "adaptive-detail","Consolas",80,25,0.5,False))
 
+SETTINGS_COMMANDS = ["render profile ui","render font Consolas","render glyph adaptive-detail","render quality 2","render aspect 0.65","render glyph adaptive-motion","render defaults","render profile ui","render quality 0","render emitter full","render emitter compact","render quality 9","render save","perf","render show","render defaults","perf"]
+
 def require(condition, message):
     if not condition: raise ValueError(message)
 
@@ -94,7 +96,7 @@ class Campaign:
         self.work=self.output/"unrelated-working-directory";self.work.mkdir(exist_ok=True)
         self.report={"schema":"asciiomium-renaissance-visual-v1","source_revision":args.expected_revision,
                      "success":False,"failure":None,"processes":[],"captures":[],"calibrations":[],
-                     "native_cases":[],"live_cases":[],"physical_windows_terminal":False}
+                     "native_cases":[],"live_cases":[],"settings_cases":[],"physical_windows_terminal":False}
         self.identities=set();self.native_fingerprints={};self.calibration_fingerprints={}
     def run(self, name, command, timeout=90):
         stdout=self.output/(name+".stdout.txt");stderr=self.output/(name+".stderr.txt")
@@ -244,6 +246,126 @@ class Campaign:
                "scope":r["scope"],"full_reference_kind":r["full_reference_kind"],"sample_count":samples,"incremental":incremental}
         self.report["native_cases"].append(entry)
         write_json(self.output/"summary.json",self.report)
+    def settings_session(self,name,settings_path,commands=None):
+        paths={k:self.output/(name+suffix) for k,suffix in
+               (("report",".json"),("cells",".cells.json"),("vt",".vt"),("svg",".svg"),("transcript",".jsonl"))}
+        command=[self.binary/"asciiomium_live.exe","--private","--fixture","render-lab","--freeze",
+                 "--width","640","--height","360","--columns","80","--rows","25",
+                 "--render-settings",settings_path,"--duration-ms",str(30000 if commands else 2200),
+                 "--no-terminal","--quiet","--verify-incremental","--report",paths["report"],
+                 "--cells-output",paths["cells"],"--vt-output",paths["vt"],"--evidence-svg",paths["svg"],
+                 "--vt-transcript",paths["transcript"]]
+        if commands:
+            # --verify-incremental enables the cache while parsing. Restore the
+            # initial reference policy after that flag; keep the oracle switch
+            # available for later keyboard-selected adaptive/cache modes.
+            command+=["--render-profile","reference"]
+            raw=b"".join(b"\x1b\x0f"+text.encode("ascii")+b"\r" for text in commands)+b"\x1b\x11"
+            command+=["--input-hex",raw.hex()]
+        self.run(name,command,90)
+        r=read_json(paths["report"]);identity=r["telemetry"]["identity"]
+        require(identity["source_revision"]==self.args.expected_revision and identity["source_tree"]==self.args.expected_tree
+                and identity["source_dirty"] is False,"settings session exact source")
+        require(identity["cef_headers_match_runtime"] and r["cef_compile"]==PINNED_CEF,"settings session CEF identity")
+        require(r["load"]["complete"] and r["load"]["error_code"]==0 and not r["callbacks"]["failed"],"settings session browser health")
+        require(r["runtime"]["closed_cleanly"] and r["runtime"]["terminal_restored"] and r["browser"]["profile_cleanup"],"settings session cleanup")
+        require(r["runtime"]["final_frame_matches_configuration"] and not r["runtime"]["terminal_output"],"settings final-frame authority")
+        cfg=r["telemetry"]["configuration"]
+        expected_config={"fixture_id":"render-lab","fixture_frozen":True,"source_width":640,"source_height":360,
+                         "terminal_columns":80,"terminal_rows":25,"fit_mode":"contain"}
+        for key,value in expected_config.items():require(cfg[key]==value,"settings fixture/geometry drift: "+key)
+        require(r["fixture_resolution"]=="executable-relative"
+                and cfg["fixture_manifest_sha256"]==digest_file(self.fixtures/"MANIFEST.json"),"settings staged fixture identity")
+        require(r["telemetry"]["output"]["bytes_written_to_terminal"] is None,"settings headless transport was misrepresented")
+        supervisor=r["private_supervisor"]
+        require(supervisor["worker_exit"]==0 and supervisor["process_tree_reaped"] and supervisor["profile_removed"]
+                and not supervisor["forced_descendants"],"settings private process custody")
+        require(r["sandbox"]=="disabled-temporary-direct-executable-bootstrap","settings development security boundary")
+        replay=verify_snapshot(paths["cells"],paths["vt"],paths["svg"])
+        replay["transcript"]=verify_corpus(paths["transcript"])
+        frames=r["scheduler"]["rendered_frames"]
+        require(frames==replay["transcript"]["frames"]==r["runtime"]["vt_transcript_frames"]>0,"settings transcript frame accounting")
+        require(replay["transcript"]["selected_bytes"]==r["telemetry"]["output"]["bytes_serialized"],"settings transcript byte accounting")
+        require(r["runtime"]["diagnostic_transcript_overhead"],"settings oracle overhead declaration")
+        records=[]
+        with paths["transcript"].open(encoding="utf8") as stream:
+            header=json.loads(next(stream))
+            require(header["schema"]=="asciiomium-live-vt-v2","settings frame authority schema")
+            for line in stream:
+                frame=json.loads(line)
+                if "sequence" in frame:
+                    records.append({key:frame[key] for key in ("settings_generation","glyph_encoder","adaptive_quality",
+                                   "cell_aspect","atlas_fingerprint","incremental","force_full","geometry_generation")})
+        incremental_frames=sum(frame["incremental"] for frame in records)
+        require(r["renderer"]["incremental_verified_frames"]==incremental_frames,"every adaptive settings frame must use full oracle")
+        require(r["renderer"]["incremental_sampled_cells"]+r["renderer"]["incremental_reused_cells"]==incremental_frames*80*25,
+                "settings cache cell accounting")
+        entry={"name":name,"report":paths["report"].name,"replay":replay,"frame_configurations":records,
+               "sha256":{key:digest_file(path) for key,path in paths.items()},
+               "measurement_scope":"keyboard-driven settings and persistence correctness; deliberately includes oracle work"}
+        self.identities.add(identity["source_tree"])
+        return entry,r,records
+    def settings(self):
+        settings_path=self.output/"explicit-render-settings.txt"
+        require(not settings_path.exists(),"settings qualification must start without an existing preferences file")
+        entry,r,records=self.settings_session("settings-keyboard",settings_path,SETTINGS_COMMANDS)
+        require(r["exit_reason"]=="quit-chord" and r["input"]["hex_sent"] and not r["input"]["script_sent"],"host keyboard command admission")
+        require(r["input"]["decoded_events"]==sum(len(command)+2 for command in SETTINGS_COMMANDS)+1,"host keyboard event count")
+        require(r["input"]["unsupported_events"]==0 and r["input"]["cef_events"]==0
+                and r["input"]["pointer_decoded_events"]==0,"host command bytes leaked into browser content")
+        require(r["renderer"]["settings_changes"]==r["telemetry"]["configuration"]["settings_changes"]==12
+                and r["renderer"]["settings_rejections"]==1,"settings commit/rejection accounting")
+        require(r["renderer"]["glyph_encoder"]=="halfblock-u2580" and r["renderer"]["adaptive_quality"]==1
+                and not r["renderer"]["incremental"],"render defaults did not restore reference pixels")
+        cfg=r["telemetry"]["configuration"]
+        require(cfg["emitter"]=="full" and cfg["pacing"]=="completion-delay" and cfg["frame_cap_fps"]==20,"render defaults did not restore reference policy")
+        require(entry["replay"]["transcript"]["encountered_settings_generations"]==list(range(13)),"a committed settings state was not rendered")
+        require(entry["replay"]["transcript"]["last_settings_generation"]==12,"settings terminal authority did not reach final state")
+        fallback_case=next(case for case in self.report["native_cases"] if case["label"]=="ui-fallback")
+        fallback=read_json(self.output/fallback_case["report"])["mask_fingerprint"]
+        measured=self.calibration_fingerprints["Consolas"]
+        expected=[
+            ("halfblock-u2580",1,0.5,"",False),
+            ("adaptive-ui-v1",1,0.5,fallback,True),
+            ("adaptive-ui-v1",1,0.5,measured,True),
+            ("adaptive-detail-v1",1,0.5,measured,True),
+            ("adaptive-detail-v1",2,0.5,measured,True),
+            ("adaptive-detail-v1",2,0.65,measured,True),
+            ("adaptive-motion-v1",2,0.65,measured,True),
+            ("halfblock-u2580",1,0.5,"",False),
+            ("adaptive-ui-v1",1,0.5,fallback,True),
+            ("adaptive-ui-v1",0,0.5,fallback,True),
+            ("adaptive-ui-v1",0,0.5,fallback,True),
+            ("adaptive-ui-v1",0,0.5,fallback,True),
+            ("halfblock-u2580",1,0.5,"",False)]
+        for frame in records:
+            actual=tuple(frame[key] for key in ("glyph_encoder","adaptive_quality","cell_aspect","atlas_fingerprint","incremental"))
+            require(actual==expected[frame["settings_generation"]],"rendered settings state differs from committed command")
+        saved=settings_path.read_text(encoding="ascii").splitlines()
+        require(saved[0]=="asciiomium-render-settings-v1","saved settings version")
+        expected_saved={"glyph":"adaptive-ui","colors":"1024","filter":"box","fit":"contain","aspect":"0.5",
+                        "fps":"30","pacing":"deadline","emitter":"compact","quality":"0","incremental":"on",
+                        "quantizer":"baseline","dither":"0","font":"auto","repaint-ms":"0"}
+        pairs=[line.split("=",1) for line in saved[1:] if line]
+        require(len(pairs)==len(expected_saved) and dict(pairs)==expected_saved,"saved settings include wrong or unrelated state")
+        saved_digest=digest_file(settings_path)
+        entry.update(saved_settings=settings_path.name,saved_settings_sha256=saved_digest,commands=SETTINGS_COMMANDS,
+                     committed_settings=12,rejected_settings=1)
+        self.report["settings_cases"].append(entry)
+        write_json(self.output/"summary.json",self.report)
+        reload_entry,reloaded,reload_records=self.settings_session("settings-reload",settings_path)
+        cfg=reloaded["telemetry"]["configuration"];renderer=reloaded["renderer"]
+        require(reloaded["exit_reason"]=="duration" and renderer["settings_changes"]==renderer["settings_rejections"]==0,"settings reload changed state unexpectedly")
+        require(cfg["glyph_encoder"]=="adaptive-ui-v1" and cfg["adaptive_quality"]==0 and cfg["frame_cap_fps"]==30
+                and cfg["emitter"]=="compact" and cfg["pacing"]=="start-deadline-v1" and cfg["cell_aspect"]==0.5,"saved settings did not load")
+        require(renderer["incremental"] and renderer["atlas_model"]=="font-unknown-ideal-structural-blocks"
+                and renderer["incremental_reference_kind"]=="unpruned-adaptive-fit-v1","reload rendering authority")
+        require(reload_entry["replay"]["transcript"]["encountered_settings_generations"]==[0]
+                and all(frame["atlas_fingerprint"]==fallback for frame in reload_records),"reload mask/settings authority")
+        require(digest_file(settings_path)==saved_digest,"reload modified saved settings")
+        reload_entry.update(saved_settings=settings_path.name,saved_settings_sha256=saved_digest)
+        self.report["settings_cases"].append(reload_entry)
+        write_json(self.output/"summary.json",self.report)
     def gallery(self):
         data=json.dumps({"captures":self.report["captures"],"cases":self.report["native_cases"]}).replace("</","<\\/")
         page="""<!doctype html><meta charset="utf-8"><title>ASCIIomium Renaissance visual atlas</title>
@@ -282,7 +404,8 @@ byId('detail').textContent=JSON.stringify({p50_ms:candidate.p50_ms,p95_ms:candid
             require(hashlib.sha1(b"blob "+str(len(body)).encode()+b"\0"+body).hexdigest()==expected,"fixture content drift: "+name)
         protocol={"schema":"asciiomium-renaissance-protocol-v1","fixtures":FIXTURES,"grids":GRIDS,"variants":VARIANTS,
                   "native_samples":8,"native_warmup":1,"source_viewport":[960,540],"sampling":"box","colors":"1024",
-                  "live_cases":LIVE_CASES,"fixture_manifest_sha256":digest_file(self.fixtures/"MANIFEST.json"),
+                  "live_cases":LIVE_CASES,"settings_keyboard_commands":SETTINGS_COMMANDS,"settings_commit_count":12,
+                  "fixture_manifest_sha256":digest_file(self.fixtures/"MANIFEST.json"),
                   "selection":"fixed before any candidate measurements","physical_terminal":False,
                   "creative_freeze_limit":"canvas/video freeze does not freeze asynchronous capability status; one captured pixel source is reused across candidates, without capability-success or cross-launch pixel claims",
                   "short_tail_limit":"with 8 samples nearest-rank p95 and p99 both equal maximum",
@@ -311,6 +434,7 @@ byId('detail').textContent=JSON.stringify({p50_ms:candidate.p50_ms,p95_ms:candid
         for name,fixture,mode,font,columns,rows,aspect,freeze in LIVE_CASES:
             entry,_,_=self.live("live-"+name,fixture,mode,font,columns,rows,aspect,freeze,True,1500)
             self.report["live_cases"].append(entry)
+        self.settings()
         require(len(self.identities)==1,"campaign mixed source trees")
         self.report["source_tree"]=next(iter(self.identities))
         self.report["protocol_sha256"]=digest_file(self.output/"protocol.json")
@@ -322,7 +446,7 @@ byId('detail').textContent=JSON.stringify({p50_ms:candidate.p50_ms,p95_ms:candid
         write_json(self.output/"summary.json",self.report)
         print(json.dumps({"success":self.report["success"],"source_revision":self.args.expected_revision,
                           "source_tree":self.report.get("source_tree"),"native_cases":len(self.report["native_cases"]),
-                          "live_cases":len(self.report["live_cases"]),"summary_sha256":digest_file(self.output/"summary.json"),
+                          "live_cases":len(self.report["live_cases"]),"settings_cases":len(self.report["settings_cases"]),"summary_sha256":digest_file(self.output/"summary.json"),
                           "failure":self.report["failure"]},indent=2))
 
 def main():

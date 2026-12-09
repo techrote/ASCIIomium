@@ -9,6 +9,7 @@ a reconstruction of the declared mask, not a Windows Terminal font screenshot.
 import argparse
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import unicodedata
@@ -130,14 +131,45 @@ def json_lines(path):
         for line in stream:
             yield json.loads(line)
 
+def live_v2_settings(record):
+    generation=record.get("settings_generation")
+    if type(generation) is not int or not 0<=generation<=0xffffffffffffffff:
+        raise ValueError("live v2 settings_generation must be a nonnegative uint64")
+    encoder=record.get("glyph_encoder")
+    if (type(encoder) is not str or not 1<=len(encoder)<=64 or
+            any(not 32<=ord(ch)<=126 for ch in encoder)):
+        raise ValueError("live v2 glyph_encoder must be nonempty printable ASCII, at most 64 characters")
+    quality=record.get("adaptive_quality")
+    if type(quality) is not int or not 0<=quality<=2:
+        raise ValueError("live v2 adaptive_quality must be an integer in 0..2")
+    aspect=record.get("cell_aspect")
+    if type(aspect) not in (int,float) or aspect<=0:
+        raise ValueError("live v2 cell_aspect must be a finite positive number")
+    try:
+        finite_aspect=math.isfinite(aspect)
+    except OverflowError:
+        finite_aspect=False
+    if not finite_aspect:
+        raise ValueError("live v2 cell_aspect must be a finite positive number")
+    fingerprint=record.get("atlas_fingerprint")
+    if type(fingerprint) is not str or (fingerprint and
+            re.fullmatch(r"[0-9a-fA-F]{16}",fingerprint) is None):
+        raise ValueError("live v2 atlas_fingerprint must be empty or 16 hexadecimal characters")
+    incremental=record.get("incremental")
+    if type(incremental) is not bool:
+        raise ValueError("live v2 incremental must be a boolean")
+    return generation,(encoder,quality,aspect,fingerprint,incremental)
+
 def verify_corpus(path):
     compact=reference=None;count=equalities=0;bytes_full=bytes_compact=bytes_reference=0
     header=None;footer=None
     last_source_generation=last_geometry_generation=None
     last_dimensions=None
+    last_settings_generation=None;last_settings=None
+    encountered_settings_generations=[];encoders=[]
     for record in json_lines(path):
         if header is None:
-            if record.get("schema") not in ("asciiomium-vt-corpus-v1","asciiomium-live-vt-v1"):raise ValueError("corpus header schema")
+            if record.get("schema") not in ("asciiomium-vt-corpus-v1","asciiomium-live-vt-v1","asciiomium-live-vt-v2"):raise ValueError("corpus header schema")
             header=record
             continue
         if "complete_frames" in record:
@@ -146,7 +178,8 @@ def verify_corpus(path):
         if footer is not None:raise ValueError("record after transcript footer")
         if record.get("sequence")!=count:raise ValueError("noncontiguous corpus sequence")
         width,height=record["physical_columns"],record["physical_rows"]
-        live=header["schema"]=="asciiomium-live-vt-v1"
+        live=header["schema"] in ("asciiomium-live-vt-v1","asciiomium-live-vt-v2")
+        live_v2=header["schema"]=="asciiomium-live-vt-v2"
         if live:
             source_generation=record.get("source_generation")
             geometry_generation=record.get("geometry_generation")
@@ -168,6 +201,14 @@ def verify_corpus(path):
                 geometry_generation!=last_geometry_generation or dimensions!=last_dimensions)
             if changed_geometry and not force_full:
                 raise ValueError("live initial frame or changed geometry requires full reconstruction")
+            if live_v2:
+                settings_generation,settings=live_v2_settings(record)
+                if last_settings_generation is not None and settings_generation<last_settings_generation:
+                    raise ValueError("live v2 settings_generation regressed")
+                if settings_generation==last_settings_generation and settings!=last_settings:
+                    raise ValueError("live v2 frame settings changed without a new settings generation")
+                if settings_generation!=last_settings_generation and not force_full:
+                    raise ValueError("live v2 initial or changed settings generation requires full reconstruction")
         if compact is None or (width,height)!=(compact.columns,compact.rows):
             compact=Terminal(width,height);reference=Terminal(width,height)
         corruption=bytes.fromhex(record.get("corruption_vt_hex",""))
@@ -190,17 +231,28 @@ def verify_corpus(path):
             last_source_generation=source_generation
             last_geometry_generation=geometry_generation
             last_dimensions=dimensions
+            if live_v2:
+                if settings_generation!=last_settings_generation:
+                    encountered_settings_generations.append(settings_generation)
+                if settings[0] not in encoders:
+                    encoders.append(settings[0])
+                last_settings_generation=settings_generation
+                last_settings=settings
         count+=1;equalities+=1
         bytes_full+=len(full_data);bytes_compact+=len(delta_data);bytes_reference+=len(reference_data)
     if not count:raise ValueError("empty VT corpus")
     if "frames" in header and header["frames"]!=count:raise ValueError("truncated or extended VT corpus")
-    if header["schema"]=="asciiomium-live-vt-v1":
+    if header["schema"] in ("asciiomium-live-vt-v1","asciiomium-live-vt-v2"):
         if footer is None or footer.get("complete_frames")!=count:raise ValueError("incomplete live transcript")
     result=dict(frames=count,full_reference_equalities=equalities,full_bytes=bytes_full,
                 selected_bytes=bytes_compact,reference_delta_bytes=bytes_reference)
-    if header["schema"]=="asciiomium-live-vt-v1":
+    if header["schema"] in ("asciiomium-live-vt-v1","asciiomium-live-vt-v2"):
         result.update(last_source_generation=last_source_generation,
                       last_geometry_generation=last_geometry_generation)
+    if header["schema"]=="asciiomium-live-vt-v2":
+        result.update(last_settings_generation=last_settings_generation,
+                      encountered_settings_generations=encountered_settings_generations,
+                      encoders=encoders)
     return result
 
 def coverage(cp, mode, masks):
