@@ -14,8 +14,9 @@ import tempfile
 import zipfile
 
 FIXTURE_FILES = {"common.css", "common.js", "index.html", "flat-ui.html", "colour-ramps.html",
-                 "raster-imagery.html", "motion-scroll.html", "input-focus.html", "creative-lab.html", "creative-motion.webm", "render-lab.html", "interaction.html", "interaction-frame.html"}
+                 "raster-imagery.html", "motion-scroll.html", "input-focus.html", "creative-lab.html", "creative-motion.webm", "render-lab.html", "interaction.html", "interaction-frame.html", "photograph.html"}
 OWNER_FILES = {
+    "PHOTOGRAPH_FIXTURE.md": "docs/PHOTOGRAPH_FIXTURE.md",
     "OWNER_ACCEPTANCE_003.md": "docs/OWNER_TERMINAL_ACCEPTANCE_003.md",
     "evidence/renaissance003/2878d0e-runtime-suite.json":
         "docs/evidence/renaissance003/2878d0e-runtime-suite.json",

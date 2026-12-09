@@ -520,6 +520,25 @@ jobs:
           path: build/renaissance-throughput/
           if-no-files-found: warn
 
+      - name: Measure additional ten-second motion control
+        if: ${{ !cancelled() && steps.live_input_gate.outcome == 'success' }}
+        shell: pwsh
+        env:
+          EXPECTED_SOURCE_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          $tree = (git rev-parse 'HEAD^{tree}').Trim()
+          python tools/verify_live_throughput.py --candidate build/bin/RELEASE --reference build/reference-native/bin/RELEASE --output build/renaissance-long-throughput --expected-revision $env:EXPECTED_SOURCE_REVISION --expected-tree $tree --duration-ms 10000 --workload motion-120x40
+          if ($LASTEXITCODE -ne 0) { throw 'additional ten-second motion control failed' }
+          Get-FileHash -Algorithm SHA256 build/renaissance-long-throughput/summary.json
+
+      - name: Upload additional ten-second motion control
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: asciiomium-renaissance-long-throughput
+          path: build/renaissance-long-throughput/
+          if-no-files-found: warn
+
       - name: Build source-bound portable qualification package
         shell: pwsh
         env:

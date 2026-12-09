@@ -104,6 +104,60 @@ but perform no terminal writes or flushes. Static demand-limited FPS is not
 sustained rendering capacity. Two short repeats are diagnostic observations,
 not confidence intervals.
 
+## Additional ten-second motion control
+
+The original two-second campaign remains the primary, unchanged 64-run
+protocol above. It retains every negative observation. A separate control was
+declared after inspecting its short-run timing uncertainty: on corrected source
+`1d35f9fb61c9d949e5b184e1b31c907989ff993a`, one half-block 120×40
+candidate completion/full run recorded a 647.5269 ms frame-start p99 while its
+complete-frame p99 was 5.8890 ms. The mean FPS of that two-repeat same-policy
+comparison regressed from 37.720 to 33.233. These observations do not identify
+whether the gap came from the CEF pump, initial page loading or host scheduling.
+The raw original campaign is retained as Actions artifact
+`16235487303`, archive SHA-256
+`43c576b21263eaf0ee78dc91989c1f85f6a6c65fbf30fa934623bf782e3d7604`;
+its summary SHA-256 is
+`d1ec1d78d2ed420125e99ca8ad0a11c3e2ea718c9c2f630b57ad1f50600d1c4d`.
+
+Run the additional control into a fresh, separate output directory:
+
+    python tools/verify_live_throughput.py --candidate build/bin/RELEASE --reference reference-build/bin/RELEASE --output build/live-throughput-10s --expected-revision CANDIDATE_SHA --expected-tree CANDIDATE_TREE --duration-ms 10000 --workload motion-120x40
+
+This selects the existing motion-scroll fixture at 120×40 for half-block,
+quadrant and Braille: four existing policy variants, two forward/reverse
+repeats, 10,000 ms per measured render-loop interval, and 24 real processes.
+Source dimensions, glyph/color/sampling policy, CEF cap, diagnostic exclusions,
+runtime custody and failure criteria remain the same. The original 35-second
+per-process deadline includes startup and cleanup outside that interval.
+
+There is **no trimmed warm-up and no discarded sample**. The longer interval
+helps assess how strongly early gaps influence a two-second average; it does
+not by itself assign the cause of a stall. The summary explicitly labels the
+additional control. Never pool these observations with the original campaign
+to hide a slower case, and never replace its raw reports. This motion-only
+control contains no frozen full-VT comparisons; those remain required in the
+original 64-run campaign. Dynamic cross-process frames still have independent
+animation clocks.
+
+Only the declared 2000 and 10000 ms durations and the `all` and
+`motion-120x40` workload selectors are accepted. Defaults preserve the
+original plan and exact command arguments. Unit tests retain checksums of both,
+test all 24 longer commands and reject short-duration reports or incorrect
+rate denominators presented as the longer control.
+
+When the source reports the additional loop diagnostics, the campaign preserves
+each run's CEF message-pump mean, retained p50/p95/p99, all-loop maximum,
+first completed-frame latency and maximum frame-start interval. Pump sample
+counts must equal main-loop iterations; maxima and totals must fit their
+measured render-loop interval. Historical reports without these fields keep
+null values. No percentile is pooled or substituted for an all-loop maximum.
+Pump duration is wall time and includes host scheduling pauses during the call;
+it is not exclusive CEF CPU time. First-frame latency begins with the render
+loop and includes the wait for the first presentable paint, but excludes CEF
+initialization. The probes add two clock reads per main-loop iteration when
+telemetry is enabled; that additional candidate instrumentation is declared.
+
 ## Serializer and independent replay tools
 
     build/bin/RELEASE/asciiomium_vt_throughput_benchmark.exe --json build/vt-throughput.json --samples 120 --colors 1024

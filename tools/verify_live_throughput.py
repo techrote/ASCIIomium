@@ -51,6 +51,8 @@ STAGES = ("source_acquisition", "composition", "sampling_and_fitting",
 NEW_STAGES = ("source_acquisition", "composition", "sampling_and_fitting",
               "complete_frame", "frame_start_interval")
 DURATION_MS = 2000
+DURATION_CHOICES = (DURATION_MS, 10000)
+WORKLOAD_CHOICES = ("all", "motion-120x40")
 REPEATS = 2
 
 
@@ -112,7 +114,8 @@ def near(actual, expected, label):
             label + " differs from raw counters and denominator")
 
 
-def workload_cases():
+def workload_cases(workload="all"):
+    require(workload in WORKLOAD_CHOICES, "unknown workload selector")
     cases = []
     for fixture in ("flat-ui", "motion-scroll"):
         for glyph in ENCODERS:
@@ -123,12 +126,15 @@ def workload_cases():
     for case in cases:
         case["id"] = "{fixture}-{glyph}-{columns}x{rows}".format(**case)
         case["frozen"] = case["fixture"] == "flat-ui"
+    if workload == "motion-120x40":
+        cases = [case for case in cases if case["fixture"] == "motion-scroll" and
+                 (case["columns"], case["rows"]) == (120, 40)]
     return cases
 
 
-def run_plan():
+def run_plan(workload="all"):
     plan = []
-    for case in workload_cases():
+    for case in workload_cases(workload):
         for repeat in range(REPEATS):
             order = list(VARIANTS)
             if repeat % 2:
@@ -140,7 +146,9 @@ def run_plan():
     return plan
 
 
-def command_for(directory, run, report, vt):
+def command_for(directory, run, report, vt, duration_ms=DURATION_MS):
+    require(type(duration_ms) is int and duration_ms in DURATION_CHOICES,
+            "duration must be one of the declared 2000/10000 ms intervals")
     case, variant = run["case"], VARIANTS[run["variant"]]
     command = [str(directory / "asciiomium_live.exe"), "--private",
                "--fixture", case["fixture"], "--glyph", case["glyph"],
@@ -149,7 +157,7 @@ def command_for(directory, run, report, vt):
                "--fps", "60", "--cef-fps", "60", "--colors", "1024",
                "--filter", "box", "--fit", "contain", "--cell-aspect", "0.5",
                "--quantizer", "baseline", "--dither", "0",
-               "--full-repaint-ms", "0", "--benchmark", str(DURATION_MS) + "ms",
+               "--full-repaint-ms", "0", "--benchmark", str(duration_ms) + "ms",
                "--emitter", variant["emitter"], "--telemetry", "on",
                "--no-terminal", "--quiet", "--report", str(report),
                "--vt-output", str(vt)]
@@ -214,8 +222,58 @@ def validate_timing(stage, label, expected_count=None, require_p99=False):
     return dict(stage, p99_ms=stage.get("p99_ms"))
 
 
-def validate_report(raw, run, build, revision, expected_tree=None):
+def validate_loop_diagnostics(raw, seconds, frames, stages):
+    """Optional newer wall-time probes; absent historical data remains null."""
+    if "loop_diagnostics" not in raw:
+        return None
+    diagnostics = raw["loop_diagnostics"]
+    require(isinstance(diagnostics, dict) and diagnostics.get("enabled") is True,
+            "loop diagnostics missing or disabled despite requested telemetry")
+    require(diagnostics.get("scope") ==
+            "main render loop wall time; includes page loading and OS scheduling during pump; excludes CefInitialize and shutdown",
+            "loop diagnostics use an unknown clock scope")
+    require(diagnostics.get("mean_and_max_scope") == "all accepted samples" and
+            diagnostics.get("percentile_scope") == "most recent 2048 samples; ceil(p*(N-1))",
+            "loop diagnostics changed sample scope")
+    loops = count(raw["runtime"].get("loop_iterations"), "loop_iterations", frames)
+    pump = diagnostics.get("cef_message_pump")
+    require(isinstance(pump, dict), "missing CEF pump timings")
+    require(count(pump.get("sample_count"), "pump.sample_count", 1) == loops,
+            "CEF pump timing does not cover every loop iteration")
+    require(count(pump.get("percentile_retained_samples"), "pump.retained_samples", 1) == min(loops, 2048),
+            "CEF pump percentile history is inconsistent")
+    mean = finite(pump.get("average_ms"), "pump.average_ms")
+    p50, p95, p99 = [finite(pump.get(key), "pump." + key)
+                    for key in ("p50_ms", "p95_ms", "p99_ms")]
+    require(p50 <= p95 <= p99, "CEF pump quantiles are out of order")
+    maximum = finite(diagnostics.get("cef_message_pump_max_ms"), "pump.max_ms")
+    # Native JSON rounds milliseconds to six decimal places. Account only for
+    # that representation error when reconciling all-sample time totals.
+    tolerance = max(0.001, loops * 0.000001)
+    require(maximum >= max(mean, p99) and maximum <= mean * loops + tolerance and
+            mean * loops <= seconds * 1000 + tolerance,
+            "CEF pump maximum/total exceeds its measured interval")
+    first = finite(diagnostics.get("first_completed_frame_ms"), "first_completed_frame_ms")
+    require(first <= seconds * 1000 + 0.001, "first completed frame is outside the render loop")
+    interval_max = diagnostics.get("frame_start_interval_max_ms")
+    if frames > 1:
+        interval_max = finite(interval_max, "frame_start_interval_max_ms")
+        interval = stages.get("frame_start_interval")
+        require(isinstance(interval, dict) and interval["sample_count"] == frames - 1,
+                "frame-interval maximum has no complete timing series")
+        require(interval_max >= max(interval["mean_ms"], interval["p99_ms"]) and
+                interval_max <= interval["mean_ms"] * (frames - 1) + tolerance and
+                interval["mean_ms"] * (frames - 1) <= seconds * 1000 + tolerance,
+                "frame-interval maximum/total exceeds its measured interval")
+    else:
+        require(interval_max is None, "frame-interval maximum invented for one frame")
+    return diagnostics
+
+
+def validate_report(raw, run, build, revision, expected_tree=None, duration_ms=DURATION_MS):
     """Validate successful real-run contracts; never infer unavailable old metrics."""
+    require(type(duration_ms) is int and duration_ms in DURATION_CHOICES,
+            "duration must be one of the declared 2000/10000 ms intervals")
     case, variant = run["case"], VARIANTS[run["variant"]]
     candidate = variant["build"] == "candidate"
     require(raw["schema"] == "asciiomium-live-v1", "wrong live report schema")
@@ -284,8 +342,8 @@ def validate_report(raw, run, build, revision, expected_tree=None):
     measurement = telemetry["measurement"]
     require(measurement["benchmark_mode"] is True and measurement["completed_normally"] is True and
             measurement["exit_reason"] == "duration" and raw["exit_reason"] == "duration" and
-            measurement["requested_duration_ms"] == DURATION_MS, "benchmark interval did not complete normally")
-    seconds = finite(measurement["wall_seconds"], "wall_seconds", DURATION_MS / 1000)
+            measurement["requested_duration_ms"] == duration_ms, "benchmark interval did not complete normally")
+    seconds = finite(measurement["wall_seconds"], "wall_seconds", duration_ms / 1000)
     output = telemetry["output"]
     frames = count(output["rendered_frames"], "rendered_frames", 1 if case["frozen"] else 2)
     emitted = count(output["emitted_frames"], "emitted_frames", 1)
@@ -367,6 +425,7 @@ def validate_report(raw, run, build, revision, expected_tree=None):
         "composition_copies_avoided": raw["runtime"].get("composition_copies_avoided"),
         "reference_unavailable_stages": [] if candidate else list(NEW_STAGES),
         "reference_p99_available": candidate,
+        "loop_diagnostics": validate_loop_diagnostics(raw, seconds, frames, stages),
     }
 
 
@@ -415,6 +474,7 @@ def summarize(records):
                 "end_private_bytes": [item["process"]["end"]["private_bytes"] for item in observations],
                 "stage_sample_weighted_mean_ms": stage_means,
                 "per_run_stage_quantiles": quantiles,
+                "per_run_loop_diagnostics": [item.get("loop_diagnostics") for item in observations],
             })
     return summaries
 
@@ -449,9 +509,9 @@ def comparison_rows(summaries):
     return rows
 
 
-def frozen_equalities(records):
+def frozen_equalities(records, workload="all"):
     results = []
-    for case in workload_cases():
+    for case in workload_cases(workload):
         if not case["frozen"]:
             continue
         group = [r for r in records if r["case"]["id"] == case["id"] and r.get("status") == "pass"]
@@ -476,19 +536,25 @@ def execute(args):
     spec = spec_from_file_location("asciiomium_throughput_process", helper)
     module = module_from_spec(spec)
     spec.loader.exec_module(module)
+    duration_ms = getattr(args, "duration_ms", DURATION_MS)
+    workload = getattr(args, "workload", "all")
+    require(type(duration_ms) is int and duration_ms in DURATION_CHOICES,
+            "duration must be one of the declared 2000/10000 ms intervals")
+    plan = run_plan(workload)
+    require(args.timeout_seconds > duration_ms / 1000,
+            "process deadline must exceed the requested render interval")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     summary_path = output / "summary.json"
     require(not summary_path.exists(), "output already contains a campaign; choose a fresh output directory")
     started = time.monotonic()
-    plan = run_plan()
     summary = {
         "schema": "asciiomium-live-throughput-v1", "status": "incomplete",
         "expected_revision": args.expected_revision, "expected_tree": args.expected_tree,
         "reference_revision": REFERENCE_REVISION, "reference_tree": REFERENCE_TREE,
         "harness_sha256": digest(Path(__file__)), "python": platform.python_version(),
         "host_platform": platform.platform(), "expected_runs": len(plan),
-        "duration_ms_per_run": DURATION_MS, "repeats": REPEATS,
+        "duration_ms_per_run": duration_ms, "repeats": REPEATS,
         "requested_fps_cap": 60, "source_dimensions": [640, 360],
         "qualification": "Automated Windows headless real CEF; no physical terminal writes or owner hardware acceptance",
         "scope": [
@@ -496,7 +562,9 @@ def execute(args):
             "Deadline full and deadline compact+incremental are separately labelled policy changes.",
             "AB then BA ordering; four variants run forward then reverse for each workload/grid.",
             "Motion processes have independent animation clocks; no cross-process frame equality or causal paired-frame speedup claim.",
-            "Frozen static final full-VT equality includes both repeats and every policy variant.",
+            ("Frozen static final full-VT equality includes both repeats and every policy variant."
+             if workload == "all" else
+             "This motion-only control excludes frozen cases; retain the original campaign's frozen full-VT equalities separately."),
             "Frozen idle FPS is demand-limited and is not a sustained capacity measurement.",
             "Stage means use all samples; p50/p95/p99 remain per-run values and are never pooled from quantiles.",
             "Reference source lacks p99 and acquisition/composition/fitting/complete-frame timing; unavailable values remain null.",
@@ -507,6 +575,16 @@ def execute(args):
         ],
         "variants": VARIANTS, "plan": plan, "builds": {}, "records": [], "failures": [],
     }
+    if duration_ms != DURATION_MS or workload != "all":
+        summary["additional_control"] = {
+            "protocol": ("motion-120x40-10s-v1" if duration_ms == 10000 and
+                         workload == "motion-120x40" else "selected-duration-workload-v1"),
+            "workload_selector": workload,
+            "purpose": "Investigate initial-paint, CEF-pump or host-scheduling gaps observed in the original two-second Windows campaign.",
+            "original_64_run_protocol_is_separate": True,
+            "warmup_trimmed": False, "samples_discarded": False,
+            "interpretation": "Additional observations; does not replace, pool with, or remove negative observations from the original campaign.",
+        }
     write_json(summary_path, summary)
     try:
         for kind in ("reference", "candidate"):
@@ -522,7 +600,7 @@ def execute(args):
             folder.mkdir()
             report, vt = folder / "report.json", folder / "final.vt"
             stdout, stderr = folder / "stdout.log", folder / "stderr.log"
-            command = command_for(directory, run, report, vt)
+            command = command_for(directory, run, report, vt, duration_ms)
             record = dict(run, command=command, status="incomplete")
             summary["records"].append(record)
             write_json(summary_path, summary)
@@ -539,7 +617,7 @@ def execute(args):
                 raw = read_json(report)
                 kind = VARIANTS[run["variant"]]["build"]
                 observation = validate_report(raw, run, summary["builds"][kind],
-                                              args.expected_revision, args.expected_tree)
+                                              args.expected_revision, args.expected_tree, duration_ms)
                 if kind in identity_seen:
                     require(observation["identity"] == identity_seen[kind], "build identity changed between runs")
                 else:
@@ -573,7 +651,7 @@ def execute(args):
         summary["comparisons"] = comparison_rows(summary["aggregates"])
         summary["negative_fps_observations"] = [
             r for r in summary["comparisons"] if r["negative_fps_observation"]]
-        summary["frozen_full_vt_equalities"] = frozen_equalities(summary["records"])
+        summary["frozen_full_vt_equalities"] = frozen_equalities(summary["records"], workload)
         if any(r["status"] != "pass" for r in summary["frozen_full_vt_equalities"]):
             summary["failures"].append({"error": "Frozen final full-VT equality incomplete or failed"})
         summary["status"] = "pass" if not summary["failures"] and len(summary["records"]) == len(plan) else "fail"
@@ -597,6 +675,10 @@ def main():
     parser.add_argument("--expected-revision", required=True, help="exact clean candidate 40-character source SHA")
     parser.add_argument("--expected-tree", help="optional independent candidate tree SHA")
     parser.add_argument("--timeout-seconds", type=float, default=35, help="per-process deadline, including startup/cleanup")
+    parser.add_argument("--duration-ms", type=int, choices=DURATION_CHOICES, default=DURATION_MS,
+                        help="render-loop duration; default preserves the original 2000 ms protocol")
+    parser.add_argument("--workload", choices=WORKLOAD_CHOICES, default="all",
+                        help="all keeps the original 64 runs; motion-120x40 selects 24 runs")
     args = parser.parse_args()
     for field in ("expected_revision", "expected_tree"):
         value = getattr(args, field)

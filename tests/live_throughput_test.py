@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib.util
 import json
 import os
@@ -30,10 +31,10 @@ def timing(samples=100, candidate=True):
     return value
 
 
-def report_for(run):
+def report_for(run, duration_ms=harness.DURATION_MS):
     variant, case = harness.VARIANTS[run["variant"]], run["case"]
     candidate = variant["build"] == "candidate"
-    frames, seconds = 100, 2.0
+    frames, seconds = 100, duration_ms / 1000
     cells = frames * case["columns"] * case["rows"]
     process_snapshot = {"working_set_bytes": 1024, "private_bytes": 2048,
                         "logical_processors": 2, "lifetime_peak_working_set_bytes": 4096}
@@ -86,13 +87,13 @@ def report_for(run):
             "schema": "asciiomium-runtime-telemetry-v1", "identity": identity,
             "configuration": configuration,
             "measurement": {"benchmark_mode": True, "completed_normally": True,
-                            "exit_reason": "duration", "requested_duration_ms": 2000, "wall_seconds": seconds},
+                            "exit_reason": "duration", "requested_duration_ms": duration_ms, "wall_seconds": seconds},
             "output": {"rendered_frames": frames, "emitted_frames": frames, "empty_payload_frames": 0,
                        "frame_accounting_consistent": True, "full_reconstructions": 1,
                        "bytes_serialized": 10000, "bytes_written_to_terminal": None,
                        "same_frame_full_bytes": None, "same_frame_differential_bytes": None,
                        "same_frame_differential_to_full_ratio": None, "rendered_fps": frames / seconds,
-                       "emitted_fps": frames / seconds, "bytes_per_second": 5000.0,
+                       "emitted_fps": frames / seconds, "bytes_per_second": 10000 / seconds,
                        "bytes_per_rendered_frame": 100.0, "written_cells": cells},
             "source": {"view_paints_start": 0, "view_paints_end": 101, "popup_paints_start": 0,
                        "popup_paints_end": 0, "presentation_generation_start": 0,
@@ -102,8 +103,9 @@ def report_for(run):
             "instrumentation": {"timings_and_process_enabled": True, "process_samples": 2},
             "timing": stages,
             "process": {"start": dict(process_snapshot), "end": dict(process_snapshot),
-                        "cpu_time_ms": 100.0, "cpu_interval_seconds": 2.0,
-                        "cpu_percent_one_core": 5.0, "cpu_percent_machine": 2.5,
+                        "cpu_time_ms": 100.0, "cpu_interval_seconds": seconds,
+                        "cpu_percent_one_core": 100 / (seconds * 10),
+                        "cpu_percent_machine": 100 / (seconds * 20),
                         "cpu_interval_source": "steady-clock midpoints around GetProcessTimes"},
         },
     }
@@ -115,11 +117,134 @@ def first_run(variant="candidate-completion-full", frozen=False):
                 run["case"]["frozen"] == frozen)
 
 
-def validate(raw, run):
-    return harness.validate_report(raw, run, {"fixture_manifest_sha256": MANIFEST}, REVISION, TREE)
+def validate(raw, run, duration_ms=harness.DURATION_MS):
+    return harness.validate_report(raw, run, {"fixture_manifest_sha256": MANIFEST},
+                                   REVISION, TREE, duration_ms)
+
+
+def add_loop_diagnostics(raw):
+    raw["runtime"]["loop_iterations"] = 3000
+    raw["loop_diagnostics"] = {
+        "enabled": True,
+        "scope": "main render loop wall time; includes page loading and OS scheduling during pump; excludes CefInitialize and shutdown",
+        "mean_and_max_scope": "all accepted samples",
+        "percentile_scope": "most recent 2048 samples; ceil(p*(N-1))",
+        "cef_message_pump": {"average_ms": 0.05, "p50_ms": 0.01, "p95_ms": 0.1,
+                             "p99_ms": 0.2, "sample_count": 3000,
+                             "percentile_retained_samples": 2048},
+        "cef_message_pump_max_ms": 40.0, "first_completed_frame_ms": 100.0,
+        "frame_start_interval_max_ms": 4.0,
+    }
+    return raw
 
 
 class LiveThroughputContracts(unittest.TestCase):
+    def test_optional_pump_diagnostics_keep_old_data_null_and_raw_maxima_per_run(self):
+        for name in harness.VARIANTS:
+            run = first_run(name)
+            self.assertIsNone(validate(report_for(run), run)["loop_diagnostics"])
+        run = first_run()
+        raw = add_loop_diagnostics(report_for(run))
+        observed = validate(raw, run)
+        self.assertEqual(raw["loop_diagnostics"], observed["loop_diagnostics"])
+        repeated = copy.deepcopy(raw)
+        repeated["loop_diagnostics"]["cef_message_pump_max_ms"] = 50.0
+        repeated["loop_diagnostics"]["first_completed_frame_ms"] = 250.0
+        repeated["loop_diagnostics"]["frame_start_interval_max_ms"] = 10.0
+        records = [dict(run, status="pass", observation=observed),
+                   dict(run, status="pass", repeat=2, observation=validate(repeated, run))]
+        result = harness.summarize(records)[0]["per_run_loop_diagnostics"]
+        self.assertEqual([40.0, 50.0], [d["cef_message_pump_max_ms"] for d in result])
+        self.assertEqual([100.0, 250.0], [d["first_completed_frame_ms"] for d in result])
+        self.assertEqual([4.0, 10.0], [d["frame_start_interval_max_ms"] for d in result])
+        self.assertEqual([0.2, 0.2], [d["cef_message_pump"]["p99_ms"] for d in result])
+
+    def test_reject_invalid_pump_counts_scopes_bounds_and_missing_observations(self):
+        run = first_run()
+        for key, value in (("enabled", False), ("scope", "CEF exclusive CPU"),
+                           ("mean_and_max_scope", "retained only"),
+                           ("cef_message_pump_max_ms", -1.0),
+                           ("cef_message_pump_max_ms", 0.1),
+                           ("cef_message_pump_max_ms", 200.0),
+                           ("first_completed_frame_ms", 2001.0),
+                           ("frame_start_interval_max_ms", 3.0),
+                           ("frame_start_interval_max_ms", None)):
+            raw = add_loop_diagnostics(report_for(run))
+            raw["loop_diagnostics"][key] = value
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                validate(raw, run)
+        for key, value in (("sample_count", 2999), ("percentile_retained_samples", 2047),
+                           ("average_ms", 1.0), ("average_ms", float("nan")),
+                           ("p50_ms", 0.3), ("p99_ms", None)):
+            raw = add_loop_diagnostics(report_for(run))
+            raw["loop_diagnostics"]["cef_message_pump"][key] = value
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                validate(raw, run)
+        for key in ("cef_message_pump", "first_completed_frame_ms", "frame_start_interval_max_ms"):
+            raw = add_loop_diagnostics(report_for(run))
+            del raw["loop_diagnostics"][key]
+            with self.subTest(missing=key), self.assertRaises(ValueError):
+                validate(raw, run)
+
+    def test_single_frame_has_no_invented_frame_interval_maximum(self):
+        raw = add_loop_diagnostics(report_for(first_run()))
+        raw["loop_diagnostics"]["frame_start_interval_max_ms"] = None
+        stages = {"frame_start_interval": timing(0)}
+        self.assertIsNone(harness.validate_loop_diagnostics(raw, 2.0, 1, stages)["frame_start_interval_max_ms"])
+        raw["loop_diagnostics"]["frame_start_interval_max_ms"] = 0.0
+        with self.assertRaises(ValueError):
+            harness.validate_loop_diagnostics(raw, 2.0, 1, stages)
+
+    def test_original_plan_and_commands_remain_exact(self):
+        # Frozen before adding the longer control. Normalize only the platform's
+        # executable-path separator; every argument, case, order and ID remains.
+        plan = harness.run_plan()
+        commands = [harness.command_for(Path("bin"), run, Path("report.json"), Path("last.vt"))
+                    for run in plan]
+        for command in commands:
+            command[0] = command[0].replace("\\", "/")
+        digest = lambda value: hashlib.sha256(json.dumps(
+            value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        self.assertEqual("fef8e9dffbbf2d134dd453eddf5de322968d0eb074905b4088ba38a96263dac9", digest(plan))
+        self.assertEqual("03b33a021e12e9dd5088b581ba81a24956463e729eb546f0d635bef6416a708e", digest(commands))
+
+    def test_long_motion_control_has_24_exact_alternating_runs(self):
+        plan = harness.run_plan("motion-120x40")
+        self.assertEqual(24, len(plan))
+        self.assertEqual(24, len({run["id"] for run in plan}))
+        self.assertEqual(list(range(24)), [run["sequence"] for run in plan])
+        self.assertEqual(list(harness.ENCODERS), list(dict.fromkeys(run["case"]["glyph"] for run in plan)))
+        for run in plan:
+            self.assertEqual(("motion-scroll", 120, 40, False),
+                tuple(run["case"][key] for key in ("fixture", "columns", "rows", "frozen")))
+            short = harness.command_for(Path("bin"), run, Path("report.json"), Path("last.vt"))
+            long = harness.command_for(Path("bin"), run, Path("report.json"), Path("last.vt"), 10000)
+            expected = list(short)
+            expected[expected.index("--benchmark") + 1] = "10000ms"
+            self.assertEqual(expected, long)
+        for offset in range(0, 24, 8):
+            self.assertEqual(list(harness.VARIANTS), [r["variant"] for r in plan[offset:offset + 4]])
+            self.assertEqual(list(reversed(harness.VARIANTS)), [r["variant"] for r in plan[offset + 4:offset + 8]])
+        self.assertEqual([], harness.frozen_equalities(plan, "motion-120x40"))
+
+    def test_long_interval_cannot_accept_short_reports_or_wrong_denominators(self):
+        for name in harness.VARIANTS:
+            run = first_run(name)
+            raw = report_for(run, 10000)
+            self.assertEqual(10.0, validate(raw, run, 10000)["output"]["rendered_fps"])
+            with self.assertRaises(ValueError):
+                validate(raw, run)
+            with self.assertRaises(ValueError):
+                validate(report_for(run), run, 10000)
+            raw["telemetry"]["output"]["rendered_fps"] = 50.0
+            with self.assertRaises(ValueError):
+                validate(raw, run, 10000)
+        for value in (0, -1, True, 2000.0, 3000, 10001):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                harness.command_for(Path("bin"), first_run(), Path("report.json"), Path("last.vt"), value)
+        with self.assertRaises(ValueError):
+            harness.run_plan("unfrozen-new-fixture")
+
     def test_exact_plan_and_alternating_order(self):
         plan = harness.run_plan()
         self.assertEqual(64, len(plan))

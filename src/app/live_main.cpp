@@ -130,6 +130,9 @@ struct LiveEvidence {
   bool final_frame_matches_configuration = false;
   asciiomium::runtime::TimingSeries acquisition_timing, composition_timing;
   asciiomium::runtime::TimingSeries renderer_timing, frame_timing, frame_interval_timing;
+  asciiomium::runtime::TimingSeries cef_pump_timing;
+  double cef_pump_max_ms = 0.0, frame_interval_max_ms = 0.0;
+  std::optional<double> first_completed_frame_ms;
   std::string atlas_fingerprint;
   std::string atlas_model = "none";
   unsigned atlas_requested = 0, atlas_missing = 0, atlas_rejected_width = 0;
@@ -264,7 +267,7 @@ std::string_view FilterName(asciiomium::render::SamplingFilter filter) {
 void PrintUsage() {
   std::cout
       << "Usage: asciiomium_live [options]\n"
-      << "  --fixture NAME          index|flat-ui|colour-ramps|raster-imagery|motion-scroll|input-focus|creative-lab|render-lab|interaction\n"
+      << "  --fixture NAME          index|flat-ui|colour-ramps|raster-imagery|motion-scroll|input-focus|creative-lab|render-lab|interaction|photograph\n"
       << "  --url URL               explicit URL instead of a bundled fixture\n"
       << "  --profile DIR           persistent profile (default LOCALAPPDATA/ASCIIomium/Profiles/Default)\n"
       << "  --private               isolated disposable profile; cannot combine with --profile\n"
@@ -534,6 +537,7 @@ std::string FixtureFileName(std::string_view fixture) {
   if (fixture == "input-focus") return "input-focus.html";
   if (fixture == "creative-lab") return "creative-lab.html";
   if (fixture == "render-lab") return "render-lab.html";
+  if (fixture == "photograph") return "photograph.html";
   if (fixture == "interaction") return "interaction.html";
   return {};
 }
@@ -924,6 +928,17 @@ void WriteReport(const std::filesystem::path& path,
       << "  \"schema\":\"asciiomium-live-v1\",\n"
       << "  \"fixture_resolution\":\"" << (options.url.empty() ? "executable-relative" : "explicit-url") << "\",\n"
       << "  \"telemetry\":" << asciiomium::runtime::SerializeTelemetry(MakeTelemetryReport(options, evidence)) << ",\n"
+      << "  \"loop_diagnostics\":{\"enabled\":" << (options.telemetry_enabled ? "true" : "false")
+      << ",\"scope\":\"main render loop wall time; includes page loading and OS scheduling during pump; excludes CefInitialize and shutdown\""
+      << ",\"cef_message_pump\":" << (options.telemetry_enabled ? TimingJson(evidence.cef_pump_timing) : "null")
+      << ",\"cef_message_pump_max_ms\":" << (options.telemetry_enabled && evidence.cef_pump_timing.count()
+          ? std::to_string(evidence.cef_pump_max_ms) : "null")
+      << ",\"first_completed_frame_ms\":" << (options.telemetry_enabled && evidence.first_completed_frame_ms
+          ? std::to_string(*evidence.first_completed_frame_ms) : "null")
+      << ",\"frame_start_interval_max_ms\":" << (options.telemetry_enabled && evidence.frame_interval_timing.count()
+          ? std::to_string(evidence.frame_interval_max_ms) : "null")
+      << ",\"mean_and_max_scope\":\"all accepted samples\""
+      << ",\"percentile_scope\":\"most recent 2048 samples; ceil(p*(N-1))\"},\n"
       << "  \"cef_compile\":\"" << JsonEscape(CEF_VERSION) << "\",\n"
       << "  \"cef_runtime\":\"" << CefRuntimeVersion() << "\",\n"
       << "  \"chromium_runtime\":\"" << ChromiumRuntimeVersion() << "\",\n"
@@ -1650,7 +1665,13 @@ int BrowserProcessMain(Options options, const CefMainArgs& main_args,
 
     while (true) {
       ++evidence.loop_iterations;
+      const auto pump_started = options.telemetry_enabled ? Clock::now() : Clock::time_point{};
       CefDoMessageLoopWork();
+      if (options.telemetry_enabled) {
+        const auto pump_ms = Milliseconds(pump_started, Clock::now());
+        evidence.cef_pump_timing.AddMilliseconds(pump_ms);
+        evidence.cef_pump_max_ms = std::max(evidence.cef_pump_max_ms, pump_ms);
+      }
       if (client->callback_failed()) {
         evidence.exit_reason = "callback_error";
         result = 6;
@@ -2044,7 +2065,13 @@ int BrowserProcessMain(Options options, const CefMainArgs& main_args,
           Milliseconds(frame_started, write_finished), recent_sampled, recent_reused);
       if (options.telemetry_enabled) {
         evidence.frame_timing.AddMilliseconds(Milliseconds(frame_started, write_finished));
-        if (previous_frame_started) evidence.frame_interval_timing.AddMilliseconds(Milliseconds(*previous_frame_started, frame_started));
+        if (!evidence.first_completed_frame_ms)
+          evidence.first_completed_frame_ms = Milliseconds(started, write_finished);
+        if (previous_frame_started) {
+          const auto interval_ms = Milliseconds(*previous_frame_started, frame_started);
+          evidence.frame_interval_timing.AddMilliseconds(interval_ms);
+          evidence.frame_interval_max_ms = std::max(evidence.frame_interval_max_ms, interval_ms);
+        }
         previous_frame_started = frame_started;
       }
       if (!payload.empty()) scheduler.MarkEmitted();

@@ -33,12 +33,13 @@ def fnv1a64(data):
     return f"{value:016x}"
 
 PINNED_CEF = "151.3.17+gf059e67+chromium-151.0.7922.138"
-FIXTURES = ("flat-ui", "render-lab", "colour-ramps", "raster-imagery", "motion-scroll", "creative-lab")
+FIXTURES = ("flat-ui", "render-lab", "colour-ramps", "raster-imagery", "motion-scroll", "creative-lab", "photograph")
 GRIDS = ((80,25), (120,40), (160,50))
 VARIANTS = (
     ("halfblock", "halfblock", None), ("quadrant", "quadrant", None), ("braille", "braille", None),
     ("ui-fallback", "adaptive-ui", None), ("ui-consolas", "adaptive-ui", "Consolas"),
     ("detail-consolas", "adaptive-detail", "Consolas"), ("motion-consolas", "adaptive-motion", "Consolas"))
+PHOTO_VARIANTS = VARIANTS + (("detail-fallback","adaptive-detail",None),("motion-fallback","adaptive-motion",None))
 LIVE_CASES = (
     ("motion-halfblock", "motion-scroll", "halfblock", None, 80,25,0.5,False),
     ("motion-quadrant", "motion-scroll", "quadrant", None,120,40,0.5,False),
@@ -89,6 +90,23 @@ def bmp_rgb(path):
             rgb[(y*width+x)*3:(y*width+x)*3+3]=bytes((r,g,b))
     return width,h,bytes(rgb),fnv1a64(rgba)
 
+def verify_loop_diagnostics(report):
+    diagnostics=report["loop_diagnostics"];pump=diagnostics["cef_message_pump"]
+    require(diagnostics["enabled"] and pump is not None,"loop wall-time diagnostics disabled")
+    require(pump["sample_count"]==report["runtime"]["loop_iterations"]>0,"CEF pump loop accounting")
+    values=[pump[key] for key in ("average_ms","p50_ms","p95_ms","p99_ms")]
+    maximum=diagnostics["cef_message_pump_max_ms"]
+    require(all(math.isfinite(value) and value>=0 for value in values+[maximum]),"invalid CEF pump timing")
+    require(max(values)<=maximum+1e-5,"CEF pump maximum excludes recorded timing")
+    first=diagnostics["first_completed_frame_ms"]
+    require(first is not None and math.isfinite(first) and 0<=first<=report["runtime"]["duration_seconds"]*1000+1,
+            "first completed frame latency is outside measured loop")
+    interval=diagnostics["frame_start_interval_max_ms"]
+    if report["scheduler"]["rendered_frames"]>1:
+        require(interval is not None and math.isfinite(interval)
+                and interval+1e-5>=report["telemetry"]["timing"]["frame_start_interval"]["p99_ms"],"frame interval maximum lost an outlier")
+    else:require(interval is None,"single frame has invented start interval")
+
 class Campaign:
     def __init__(self, args):
         self.args=args;self.output=args.output.resolve();self.output.mkdir(parents=True,exist_ok=True)
@@ -129,6 +147,7 @@ class Campaign:
         if transcript:command+=["--vt-transcript",paths["transcript"]]
         self.run(name,command)
         r=read_json(paths["report"]);identity=r["telemetry"]["identity"]
+        verify_loop_diagnostics(r)
         require(identity["source_revision"]==self.args.expected_revision and identity["source_dirty"] is False,"live exact source")
         require(identity["source_tree"]==self.args.expected_tree and identity["cef_headers_match_runtime"],"live tree/CEF identity")
         self.identities.add(identity["source_tree"])
@@ -207,11 +226,11 @@ class Campaign:
         self.report["captures"].append({"fixture":fixture,"source":image.name,"preview":png.name,
                                        "bmp_sha256":digest_file(image),"report_sha256":digest_file(report),"independent_rgba_fnv1a64":rgba_fingerprint})
         return image
-    def native(self,fixture,image,label,mode,font,columns,rows,quality=1,aspect=0.5,samples=8,incremental=False):
+    def native(self,fixture,image,label,mode,font,columns,rows,quality=1,aspect=0.5,samples=8,incremental=False,colors="1024",sampling="box"):
         name="native-"+fixture+"-"+str(columns)+"x"+str(rows)+"-"+label+"-q"+str(quality)+"-a"+str(aspect).replace(".","_")+("-reuse" if incremental else "")
         report=self.output/(name+".json");cells=self.output/(name+".cells.json");svg=self.output/(name+".svg")
         command=[self.binary/"asciiomium_adaptive_probe.exe","--input",image,"--glyph",mode,"--columns",str(columns),
-                 "--rows",str(rows),"--colors","1024","--filter","box","--fit","contain","--cell-aspect",str(aspect),
+                 "--rows",str(rows),"--colors",colors,"--filter",sampling,"--fit","contain","--cell-aspect",str(aspect),
                  "--quality",str(quality),"--samples",str(samples),"--warmup","1","--report",report,"--cells",cells]
         svg_requested=columns==80 and rows==25 and fixture in ("flat-ui","render-lab","raster-imagery") and quality==1 and aspect==0.5 and not incremental
         if svg_requested:command+=["--evidence-svg",svg]
@@ -228,7 +247,7 @@ class Campaign:
         require(r["encoder"]==ENCODERS[mode] and r["cell_aspect"]==aspect and r["incremental"]==incremental,"native mode/aspect/cache drift")
         require(data["columns"]==columns and data["rows"]==rows and len(data["cells"])==columns*rows,"exported cell geometry")
         if font:require(r["mask_fingerprint"]==self.calibration_fingerprints[font],"measured calibration mask custody")
-        require(r["colors"]=="1024" and r["filter"]=="box" and r["fit"]=="contain","native settings drift")
+        require(r["colors"]==colors and r["filter"]==sampling and r["fit"]=="contain","native settings drift")
         timings=r["renderer_samples_ms"]
         require(len(timings)==samples and all(math.isfinite(t) and t>0 for t in timings),"native raw timing samples")
         require(abs(sum(timings)/samples-r["average_ms"])<1e-7*max(1,r["average_ms"]),"native timing arithmetic")
@@ -238,7 +257,7 @@ class Campaign:
         if svg_requested:verify_svg(svg,pixels,columns*4,rows*8)
         png=self.output/(name+".png");write_png(png,columns*4,rows*8,pixels)
         entry={"name":name,"fixture":fixture,"label":label,"mode":mode,"font":font,"columns":columns,"rows":rows,
-               "quality":quality,"cell_aspect":aspect,"report":report.name,"cells":cells.name,"preview":png.name,
+               "quality":quality,"cell_aspect":aspect,"colors":colors,"sampling":sampling,"report":report.name,"cells":cells.name,"preview":png.name,
                "raster_sha256":hashlib.sha256(pixels).hexdigest(),"report_sha256":digest_file(report),
                "cells_sha256":digest_file(cells),"svg_verified":svg_requested,
                "average_ms":r["average_ms"],"p50_ms":r["p50_ms"],"p95_ms":r["p95_ms"],"p99_ms":r["p99_ms"],
@@ -264,6 +283,7 @@ class Campaign:
             command+=["--input-hex",raw.hex()]
         self.run(name,command,90)
         r=read_json(paths["report"]);identity=r["telemetry"]["identity"]
+        verify_loop_diagnostics(r)
         require(identity["source_revision"]==self.args.expected_revision and identity["source_tree"]==self.args.expected_tree
                 and identity["source_dirty"] is False,"settings session exact source")
         require(identity["cef_headers_match_runtime"] and r["cef_compile"]==PINNED_CEF,"settings session CEF identity")
@@ -383,17 +403,17 @@ Eight-sample timings are short renderer-only qualification windows; their p95/p9
 <script>const data=DATA;const byId=id=>document.getElementById(id);
 const add=(id,values)=>values.forEach(x=>byId(id).add(new Option(x,x)));
 add('fixture',[...new Set(data.cases.map(x=>x.fixture))]);add('grid',['80x25','120x40','160x50']);
-add('mode',[...new Set(data.cases.filter(x=>x.quality===1&&x.cell_aspect===0.5&&!x.incremental).map(x=>x.label))]);
+add('mode',[...new Set(data.cases.filter(x=>(x.quality===1||(x.fixture==='photograph'&&x.colors==='true'))&&x.cell_aspect===0.5&&!x.incremental).map(x=>x.label))]);
 function update(){let f=byId('fixture').value,g=byId('grid').value.split('x').map(Number),m=byId('mode').value;
-let cases=data.cases.filter(x=>x.fixture===f&&x.columns===g[0]&&x.rows===g[1]&&x.quality===1&&x.cell_aspect===0.5&&!x.incremental);
+let cases=data.cases.filter(x=>x.fixture===f&&x.columns===g[0]&&x.rows===g[1]&&(x.quality===1||(x.fixture==='photograph'&&x.colors==='true'))&&x.cell_aspect===0.5&&!x.incremental);
 const labels=[...new Set(cases.map(x=>x.label))];byId('mode').replaceChildren(...labels.map(x=>new Option(x,x)));
-byId('mode').value=labels.includes(m)?m:'ui-consolas';
-let candidate=cases.find(x=>x.label===byId('mode').value),ref=cases.find(x=>x.label==='halfblock');
+byId('mode').value=labels.includes(m)?m:(labels.includes('ui-consolas')?'ui-consolas':labels[0]);
+let candidate=cases.find(x=>x.label===byId('mode').value),ref=cases.find(x=>x.mode==='halfblock'&&x.colors===candidate.colors&&x.sampling===candidate.sampling&&x.quality===candidate.quality);
 byId('source').src=data.captures.find(x=>x.fixture===f).preview;
 byId('candidate').src=candidate.preview;byId('reference').src=ref.preview;
 byId('candidate').style.width=byId('reference').style.width=(g[0]*8)+'px';
 byId('candidateCaption').textContent=candidate.label+' — '+g.join('×')+' terminal cells';
-byId('detail').textContent=JSON.stringify({p50_ms:candidate.p50_ms,p95_ms:candidate.p95_ms,p99_ms:candidate.p99_ms,families:candidate.families,report:candidate.report},null,2);}
+byId('detail').textContent=JSON.stringify({colors:candidate.colors,sampling:candidate.sampling,quality:candidate.quality,p50_ms:candidate.p50_ms,p95_ms:candidate.p95_ms,p99_ms:candidate.p99_ms,families:candidate.families,report:candidate.report},null,2);}
 ['fixture','grid','mode'].forEach(id=>byId(id).onchange=update);byId('mode').value='ui-consolas';update();</script>"""
         (self.output/"visual-atlas.html").write_text(page.replace("DATA",data),encoding="utf8")
     def execute(self):
@@ -404,6 +424,7 @@ byId('detail').textContent=JSON.stringify({p50_ms:candidate.p50_ms,p95_ms:candid
             require(hashlib.sha1(b"blob "+str(len(body)).encode()+b"\0"+body).hexdigest()==expected,"fixture content drift: "+name)
         protocol={"schema":"asciiomium-renaissance-protocol-v1","fixtures":FIXTURES,"grids":GRIDS,"variants":VARIANTS,
                   "native_samples":8,"native_warmup":1,"source_viewport":[960,540],"sampling":"box","colors":"1024",
+                  "photographic_addition":{"fixture":"photograph","variants":PHOTO_VARIANTS,"extra_grid":[120,40],"extra_colors":"true","extra_sampling":"linear-box","extra_quality":2},
                   "live_cases":LIVE_CASES,"settings_keyboard_commands":SETTINGS_COMMANDS,"settings_commit_count":12,
                   "fixture_manifest_sha256":digest_file(self.fixtures/"MANIFEST.json"),
                   "selection":"fixed before any candidate measurements","physical_terminal":False,
@@ -422,7 +443,7 @@ byId('detail').textContent=JSON.stringify({p50_ms:candidate.p50_ms,p95_ms:candid
         images={fixture:self.capture(fixture) for fixture in FIXTURES}
         for fixture,image in images.items():
             for columns,rows in GRIDS:
-                for label,mode,font in VARIANTS:
+                for label,mode,font in (PHOTO_VARIANTS if fixture=="photograph" else VARIANTS):
                     self.native(fixture,image,label,mode,font,columns,rows)
         for quality in (0,1,2):
             for aspect in (0.4,0.65):
@@ -431,6 +452,9 @@ byId('detail').textContent=JSON.stringify({p50_ms:candidate.p50_ms,p95_ms:candid
         for mode in ("adaptive-ui","adaptive-detail","adaptive-motion"):
             self.native("render-lab",images["render-lab"],mode+"-courier",mode,"Courier New",120,40)
             self.native("render-lab",images["render-lab"],mode+"-reuse",mode,"Consolas",120,40,incremental=True)
+        for label,mode,font in PHOTO_VARIANTS:
+            self.native("photograph",images["photograph"],label+"-linear-true",mode,font,120,40,
+                        quality=2,colors="true",sampling="linear-box")
         for name,fixture,mode,font,columns,rows,aspect,freeze in LIVE_CASES:
             entry,_,_=self.live("live-"+name,fixture,mode,font,columns,rows,aspect,freeze,True,1500)
             self.report["live_cases"].append(entry)
