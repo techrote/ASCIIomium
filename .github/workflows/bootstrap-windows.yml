@@ -457,7 +457,8 @@ jobs:
         env:
           EXPECTED_SOURCE_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
-          python tools/verify_renaissance.py --binary build/bin/RELEASE --output build/renaissance-evidence --expected-revision $env:EXPECTED_SOURCE_REVISION
+          $tree = (git rev-parse 'HEAD^{tree}').Trim()
+          python tools/verify_renaissance.py --binary build/bin/RELEASE --output build/renaissance-evidence --expected-revision $env:EXPECTED_SOURCE_REVISION --expected-tree $tree
           if ($LASTEXITCODE -ne 0) { throw 'Renaissance CEF pixel/VT qualification failed' }
 
       - name: Upload Renaissance visual and frame qualification
@@ -483,6 +484,41 @@ jobs:
           }
           $entries | ConvertTo-Json -Depth 4 | Set-Content build/private-cleanup-residue.json
           $entries | Format-Table -AutoSize
+
+      - name: Build the preserved PR 46 reference for matched native comparison
+        if: ${{ !cancelled() && steps.live_input_gate.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          git fetch --no-tags origin 935d90461b8c9a2f2edc04391d54a0656690f593
+          if ($LASTEXITCODE -ne 0) { throw 'qualified reference fetch failed' }
+          git worktree add --detach build/qualified-reference 935d90461b8c9a2f2edc04391d54a0656690f593
+          if ($LASTEXITCODE -ne 0) { throw 'qualified reference checkout failed' }
+          $referenceTree = git -C build/qualified-reference rev-parse 'HEAD^{tree}'
+          if ($referenceTree.Trim() -ne '82d9cbfd80d4bb4e20f87d35f43bf13437abcd02') { throw 'qualified reference tree mismatch' }
+          $cefRoot = (Get-Item 'third_party/cef/cef_binary_151.3.17+gf059e67+chromium-151.0.7922.138_windows64').FullName
+          cmake -S build/qualified-reference -B build/reference-native -G "Visual Studio 17 2022" -A x64 "-DASCIIOMIUM_CEF_ROOT=$cefRoot"
+          if ($LASTEXITCODE -ne 0) { throw 'qualified reference configure failed' }
+          cmake --build build/reference-native --config Release --parallel --target asciiomium_live asciiomium_frame_dump
+          if ($LASTEXITCODE -ne 0) { throw 'qualified reference native build failed' }
+
+      - name: Measure matched reference and candidate live pipelines
+        if: ${{ !cancelled() && steps.live_input_gate.outcome == 'success' }}
+        shell: pwsh
+        env:
+          EXPECTED_SOURCE_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          $tree = (git rev-parse 'HEAD^{tree}').Trim()
+          python tools/verify_live_throughput.py --candidate build/bin/RELEASE --reference build/reference-native/bin/RELEASE --output build/renaissance-throughput --expected-revision $env:EXPECTED_SOURCE_REVISION --expected-tree $tree
+          if ($LASTEXITCODE -ne 0) { throw 'matched live throughput qualification failed' }
+          Get-FileHash -Algorithm SHA256 build/renaissance-throughput/summary.json
+
+      - name: Upload matched live throughput evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: asciiomium-renaissance-throughput
+          path: build/renaissance-throughput/
+          if-no-files-found: warn
 
       - name: Build source-bound portable qualification package
         shell: pwsh

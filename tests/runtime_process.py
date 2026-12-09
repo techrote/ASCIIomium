@@ -37,7 +37,7 @@ def terminate_owned_process(process: subprocess.Popen) -> dict:
 
 
 def run_recorded(command: list[str], stdout: Path, stderr: Path,
-                 timeout: float = 45) -> dict:
+                 timeout: float = 45, cwd: Path | None = None) -> dict:
     """Keep complete output files and return even when launch/timeout fails.
 
     Waiting on the process handle, rather than communicate() on a pipe, avoids
@@ -50,7 +50,7 @@ def run_recorded(command: list[str], stdout: Path, stderr: Path,
     process = None
     with stdout.open("w", encoding="utf-8") as out, stderr.open("w", encoding="utf-8") as err:
         try:
-            process = subprocess.Popen(command, stdout=out, stderr=err)
+            process = subprocess.Popen(command, stdout=out, stderr=err, cwd=cwd)
             result["state"] = "running"
             result["pid"] = process.pid
             try:
