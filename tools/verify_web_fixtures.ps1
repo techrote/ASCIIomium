@@ -57,13 +57,53 @@ if ($inputHtml -notmatch 'data-scroll-region="nested"') {
   throw "Input fixture missing nested scroll region"
 }
 
+# The photographic fixture is self-contained. Pin the exact embedded public-
+# domain source bytes so a thumbnail, synthetic replacement or remote asset
+# cannot silently change the matched visual campaign.
+$photoHtml = Get-Content -Raw (Join-Path $fixtureRoot "photograph.html")
+$photoMatches = [regex]::Matches($photoHtml, 'data:image/png;base64,([A-Za-z0-9+/=]+)')
+if ($photoMatches.Count -ne 1) {
+  throw "Photograph fixture must contain exactly one embedded PNG data URI"
+}
+$photoBytes = [Convert]::FromBase64String($photoMatches[0].Groups[1].Value)
+if ($photoBytes.Length -ne 791555) {
+  throw "Photograph source byte length differs from the pinned image"
+}
+$photoHasher = [System.Security.Cryptography.SHA256]::Create()
+try {
+  $photoSha256 = ([BitConverter]::ToString($photoHasher.ComputeHash($photoBytes))).Replace("-", "").ToLowerInvariant()
+} finally {
+  $photoHasher.Dispose()
+}
+if ($photoSha256 -ne "88431cd9653ccd539741b555fb0a46b61558b301d4110412b5bc28b5e3ea6cb5") {
+  throw "Photograph embedded source SHA-256 differs from the pinned image"
+}
+if ([BitConverter]::ToString($photoBytes, 0, 8) -ne "89-50-4E-47-0D-0A-1A-0A" -or
+    [System.Text.Encoding]::ASCII.GetString($photoBytes, 12, 4) -ne "IHDR") {
+  throw "Photograph source is not the expected PNG image"
+}
+$photoDimensions = @()
+foreach ($offset in @(16, 20)) {
+  $photoDimensions += [uint32]$photoBytes[$offset] * 16777216 +
+      [uint32]$photoBytes[$offset + 1] * 65536 +
+      [uint32]$photoBytes[$offset + 2] * 256 +
+      [uint32]$photoBytes[$offset + 3]
+}
+if ($photoDimensions[0] -ne 512 -or $photoDimensions[1] -ne 512) {
+  throw "Photograph source dimensions differ from 512 by 512"
+}
+
 $pages = @(
   "index.html",
   "flat-ui.html",
   "colour-ramps.html",
   "raster-imagery.html",
+  "photograph.html",
   "motion-scroll.html",
-  "input-focus.html"
+  "input-focus.html",
+  "creative-lab.html",
+  "render-lab.html",
+  "interaction.html"
 )
 foreach ($page in $pages) {
   if (-not (Test-Path (Join-Path $fixtureRoot $page))) {

@@ -279,6 +279,40 @@ void TestCliParsingHelpers() {
           "unsupported fit policy is rejected");
 }
 
+
+void TestCapturedPointerProjection() {
+  using namespace asciiomium::geometry;
+  const auto stretch = MakeStretch();
+  Require(stretch.ProjectTerminalCellToBrowser(-1, 0) == BrowserPoint{-50, 50},
+          "captured drag preserves negative browser coordinate");
+  Require(stretch.ProjectTerminalCellToBrowser(4, 2) == BrowserPoint{450, 250},
+          "captured release beyond viewport remains beyond browser");
+  Require(!stretch.ProjectTerminalCellToBrowser(std::numeric_limits<int>::max(), 0),
+          "unrepresentable projected coordinate is rejected before integer conversion");
+  std::size_t comparisons = 0;
+  for (const auto fit : {FitMode::Contain, FitMode::Stretch}) {
+    for (const auto aspect : {0.37, 0.5, 0.61, 0.9}) {
+      for (const auto size : {TerminalPoint{81, 23}, TerminalPoint{103, 37}, TerminalPoint{160, 51}}) {
+        const ViewportConfig config{size.column, size.row, 1, 641, 359, aspect, fit};
+        const auto transform = ViewportTransform::Create(config);
+        for (int row = 0; row < size.row; ++row) {
+          for (int column = 0; column < size.column; ++column) {
+            const auto projected = transform.ProjectTerminalCellToBrowser(column, row);
+            const auto admitted = transform.TerminalCellToBrowser(column, row);
+            Require(projected.has_value(), "bounded terminal coordinate has safe capture projection");
+            if (!projected) continue;
+            if (admitted) Require(projected == admitted, "capture projection preserves exact admitted mapping");
+            else Require(projected->x < 0 || projected->y < 0 || projected->x >= 641 || projected->y >= 359,
+                         "letterbox projection never clamps into browser content");
+            ++comparisons;
+          }
+        }
+      }
+    }
+  }
+  std::cout << "captured pointer projection comparisons=" << comparisons << '\n';
+}
+
 }  // namespace
 
 int main() {
@@ -289,6 +323,7 @@ int main() {
   TestInvalidAndPathologicalGeometry();
   TestPublicationTransitions();
   TestCliParsingHelpers();
+  TestCapturedPointerProjection();
 
   if (failures != 0) {
     std::cerr << failures << " viewport-transform assertion(s) failed\n";

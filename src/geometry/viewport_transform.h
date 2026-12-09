@@ -114,6 +114,12 @@ class ViewportTransform {
 
   [[nodiscard]] std::optional<BrowserPoint> TerminalCellToBrowser(
       int column, int row) const noexcept;
+  // Same cell-centre projection without in-content clipping, only for an
+  // already-admitted drag/release or mouse leave. Never admits an ordinary
+  // press/wheel in letterbox space. Outside points stay outside the CEF view;
+  // integer overflow returns nullopt instead of clamping to a content pixel.
+  [[nodiscard]] std::optional<BrowserPoint> ProjectTerminalCellToBrowser(
+      int column, int row) const noexcept;
   [[nodiscard]] std::optional<TerminalPoint> BrowserPixelToTerminal(
       int x, int y) const noexcept;
 

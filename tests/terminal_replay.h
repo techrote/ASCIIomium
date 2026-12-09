@@ -101,6 +101,16 @@ class Screen {
       x_ = column - 1;
       y_ = row - 1;
       wrap_pending_ = false;
+    } else if (code == 'C' || code == 'D' || code == 'E' || code == 'F' || code == 'G') {
+      if (values.size() > 1) Fail();
+      const int amount = values.empty() || values[0] == 0 ? 1 : values[0];
+      if (amount < 1 || amount > 32767) Fail();
+      if (code == 'C') x_ = std::min(columns_ - 1, x_ + amount);
+      if (code == 'D') x_ = std::max(0, x_ - amount);
+      if (code == 'E') { y_ = std::min(rows_ - 1, y_ + amount); x_ = 0; }
+      if (code == 'F') { y_ = std::max(0, y_ - amount); x_ = 0; }
+      if (code == 'G') x_ = std::min(columns_ - 1, amount - 1);
+      wrap_pending_ = false;
     } else if (code == 'J') {
       if (values != std::vector<int>{2}) Fail();
       std::fill(cells_.begin(), cells_.end(), Cell{U' ', foreground_, background_});
@@ -109,16 +119,22 @@ class Screen {
         foreground_ = {};
         background_ = {};
       } else {
-        if (values[0] != 38 && values[0] != 48) Fail();
-        Color color;
-        if (values.size() == 3 && values[1] == 5) {
-          if (values[2] < 0 || values[2] > 255) Fail();
-          color = {1, values[2], 0, 0};
-        } else if (values.size() == 5 && values[1] == 2) {
-          for (int i = 2; i < 5; ++i) if (values[i] < 0 || values[i] > 255) Fail();
-          color = {2, values[2], values[3], values[4]};
-        } else Fail();
-        (values[0] == 38 ? foreground_ : background_) = color;
+        for (std::size_t at = 0; at < values.size();) {
+          const int target = values[at];
+          if ((target != 38 && target != 48) || values.size() - at < 3) Fail();
+          Color color;
+          if (values[at + 1] == 5) {
+            if (values[at + 2] < 0 || values[at + 2] > 255) Fail();
+            color = {1, values[at + 2], 0, 0};
+            at += 3;
+          } else if (values[at + 1] == 2 && values.size() - at >= 5) {
+            for (std::size_t i = at + 2; i < at + 5; ++i)
+              if (values[i] < 0 || values[i] > 255) Fail();
+            color = {2, values[at + 2], values[at + 3], values[at + 4]};
+            at += 5;
+          } else Fail();
+          (target == 38 ? foreground_ : background_) = color;
+        }
       }
     } else Fail();
   }

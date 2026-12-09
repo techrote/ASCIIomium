@@ -45,6 +45,20 @@ class ModeQuantizer final : public ColorQuantizer {
   ColorMode mode_;
 };
 
+// Optional Oklab palette-distance lookup. A 5-bit/channel representative
+// lattice selects the nearest member of the existing palette; RGB input
+// quantization to the lattice makes this an explicitly approximate lookup.
+class OklabQuantizer final : public ColorQuantizer {
+ public:
+  explicit OklabQuantizer(ColorMode mode);
+  [[nodiscard]] TerminalColor Quantize(Rgb8 color) const noexcept override;
+  [[nodiscard]] ColorMode mode() const noexcept override { return mode_; }
+ private:
+  ColorMode mode_;
+  std::vector<TerminalColor> palette_;
+  std::vector<std::uint16_t> lookup_;
+};
+
 // Deterministic uniform channel quantisation used by the fixed RGB gamuts.
 // `levels` must be >= 2. Endpoints map exactly: 0 -> 0 and 255 -> 255.
 [[nodiscard]] std::uint8_t QuantizeChannel(std::uint8_t value,

@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ASCIIomium render lab v1</title>
+<style>
+:root{color-scheme:dark;font-family:Arial,sans-serif;background:#10161f;color:#ecf3f6}*{box-sizing:border-box}body{margin:0;padding:16px;max-width:1100px}header{display:flex;align-items:baseline;gap:16px;border-bottom:1px solid #607083;padding-bottom:10px}h1{font-size:22px;margin:0;color:#6ae0ca}small{font-size:12px;color:#a9bacb}main{display:grid;grid-template-columns:1.15fr 1fr;gap:12px;margin-top:12px}section{border:1px solid #445263;background:#18222f;padding:12px;min-width:0}h2{font-size:14px;margin:0 0 8px;color:#f1c87a}.samples p{margin:4px 0;white-space:nowrap}.light{background:#e9e8df;color:#121b25;padding:8px;margin:8px 0}.low{color:#7e8e9e;background:#22303d}.mono{font-family:Consolas,monospace}.diagram{grid-column:1/-1}canvas{display:block;width:100%;height:142px;background:#0a1018}input,button,select{font:14px Arial,sans-serif;color:#ebf5fa;background:#2c4055;border:1px solid #8dabb9;padding:5px;max-width:100%;margin:3px 0}button{cursor:pointer;background:#205948}label{font-size:12px;display:block}table{border-collapse:collapse;width:100%;font-size:12px;margin:8px 0}td,th{border-bottom:1px solid #526071;text-align:left;padding:4px}.swatches{display:flex;height:22px;gap:1px}.swatches span{flex:1}.gradient{height:24px;background:linear-gradient(90deg,#050610,#244b76,#4a9caa,#becaa0,#fff1db);margin:6px 0}footer{font-size:12px;color:#99b4be;margin-top:10px}@media(max-width:600px){body{padding:10px}main{gap:8px}section{padding:8px}header small{display:none}}
+</style>
+<header><h1>Pixel rendering / controlled lab</h1><small>Text, edges, controls and motion from live Chromium</small></header>
+<main>
+<section class="samples"><h2>Fine text and contrast</h2>
+<p style="font-size:8px">8 px: Minimum ill1I0O, ink / edge / 0123456789</p>
+<p style="font-size:10px">10 px: Minimum ill1I0O, 0123456789</p>
+<p style="font-size:12px">12 px: Browser text and diagonal strokes</p>
+<p style="font-size:16px">16 px: Readable navigation</p>
+<p style="font-size:22px">22 px: Motion and form</p>
+<div class="light"><span class="mono" style="font-size:13px">Aa Ee Mm Nn Rr / \ | + =</span><br><span style="font-size:11px">Light background / thin black text.</span></div>
+<div class="low" style="font-size:12px">Low contrast: cheaper modes may win.</div>
+</section>
+<section><h2>Ordinary browser controls</h2>
+<label>Local editable field<input value="Terminal-native Chromium" id="name"></label>
+<button id="press">Activate</button> <select aria-label="Resolution"><option>160 by 50</option><option>120 by 40</option><option>80 by 25</option></select>
+<output id="count" style="font-size:12px">0 activations</output>
+<table><tr><th>Layer</th><th>State</th><th>Value</th></tr><tr><td>Input</td><td>Ready</td><td>0.125</td></tr><tr><td>Edges</td><td>Visible</td><td>1 px</td></tr><tr><td>Colour</td><td>Local</td><td>RGB</td></tr></table>
+<div class="gradient"></div><div class="swatches"><span style="background:#ef5350"></span><span style="background:#f7ca62"></span><span style="background:#82d976"></span><span style="background:#55cbd5"></span><span style="background:#5477da"></span><span style="background:#ad6ad6"></span></div>
+</section>
+<section class="diagram"><h2>Structural lines, subcell occupancy and moving detail</h2><canvas id="plot" width="896" height="180"></canvas></section>
+</main><footer>Frozen with ?freeze=1. No external requests. All displayed text and geometry are rendered by Chromium.</footer>
+<script>
+const frozen=new URLSearchParams(location.search).get('freeze')==='1';
+const canvas=document.getElementById('plot'),ctx=canvas.getContext('2d');let counter=0;
+document.getElementById('press').addEventListener('click',()=>{document.getElementById('count').value=(++counter)+' activations';});
+function draw(t){ctx.fillStyle='#0a1018';ctx.fillRect(0,0,896,180);
+ctx.strokeStyle='#d9e5e7';ctx.lineWidth=1;
+for(let i=0;i<8;i++){ctx.beginPath();ctx.moveTo(12+i*12,15);ctx.lineTo(115,160-i*14);ctx.stroke();}
+ctx.strokeStyle='#5edcc1';ctx.lineWidth=2;ctx.strokeRect(145,24,112,104);
+ctx.beginPath();ctx.moveTo(145,128);ctx.lineTo(201,24);ctx.lineTo(257,128);ctx.closePath();ctx.stroke();
+ctx.strokeStyle='#e9b864';ctx.beginPath();ctx.arc(312,78,50,0,Math.PI*2);ctx.stroke();
+for(let y=0;y<64;y++)for(let x=0;x<96;x++){ctx.fillStyle=(x+y)%2?'#d5dce7':'#273043';ctx.fillRect(385+x,32+y,1,1);}
+const g=ctx.createLinearGradient(515,0,690,0);g.addColorStop(0,'#171f43');g.addColorStop(.5,'#5ac2ba');g.addColorStop(1,'#f2c582');ctx.fillStyle=g;ctx.fillRect(515,26,175,108);
+ctx.fillStyle='#dbeaf0';ctx.font='13px Arial';ctx.fillText('1 px / diagonal / ring / texture / ramp',14,173);
+const phase=frozen?0:(t/20)%140;ctx.fillStyle='#4ed2b7';ctx.fillRect(725+phase,35,15,80);ctx.fillStyle='#f0ad65';ctx.fillRect(730,128,140,2);
+if(!frozen)requestAnimationFrame(draw);}
+draw(0);
+</script></html>

@@ -113,15 +113,36 @@ class Handler(http.server.BaseHTTPRequestHandler):
             body = (ROOT / "fixtures/runtime/storage.html").read_bytes()
         elif path == "/policies":
             body = (ROOT / "fixtures/runtime/policies.html").read_bytes()
+        elif path in ("/interaction.html", "/interaction-frame.html"):
+            body = (ROOT / "fixtures/runtime" / path[1:]).read_bytes()
         elif path == "/download-page":
-            body = b'<!doctype html><title>READY:download</title><style>body{margin:0}a{position:absolute;left:10px;top:10px;width:200px;height:50px}</style><a href="/download">Download benign test file</a>'
+            body = b'''<!doctype html><title>INITIAL:download</title>
+<style>body{margin:0;background:#123;color:white}a{display:block;position:absolute;left:10px;top:10px;width:200px;height:50px;background:#cef;color:#123}</style>
+<a id="download-link" href="/download">Download benign test file</a>
+<script>
+const link=document.getElementById('download-link');
+let stage=0;
+link.addEventListener('pointermove',e=>{
+  if(e.isTrusted && stage===0){stage=1;document.title='HOVER:download';}
+});
+link.addEventListener('pointerdown',e=>{
+  if(e.isTrusted && e.button===0 && stage===1){stage=2;document.title='PRESS:download';}
+});
+link.addEventListener('click',e=>{
+  if(!e.isTrusted || e.button!==0 || stage!==2){e.preventDefault();return;}
+  stage=3;document.title='CLICK:download';
+});
+requestAnimationFrame(()=>requestAnimationFrame(()=>{if(stage===0)document.title='READY:download';}));
+</script>'''
+        elif path in ("/creative-lab.html", "/creative-motion.webm"):
+            body = (ROOT / "fixtures/web" / path[1:]).read_bytes()
         elif path == "/download":
             body = PAYLOAD
         else:
             name = path.strip("/") or "a"
             body = f'<!doctype html><title>PAGE:{name}:{request_count}</title><h1>{name}</h1>'.encode()
         self.send_response(200)
-        self.send_header("Content-Type", "application/octet-stream" if path == "/download" else "text/html; charset=utf-8")
+        self.send_header("Content-Type", "application/octet-stream" if path == "/download" else ("video/webm" if path == "/creative-motion.webm" else "text/html; charset=utf-8"))
         if path == "/download":
             # The remote name must never control an on-disk path.
             self.send_header("Content-Disposition", 'attachment; filename="../../remote-name.exe"')
@@ -148,6 +169,7 @@ def main() -> None:
     results = []
     source, source_tree = None, None
     binary = {"sha256": None, "identity": None}
+    interaction_fixtures = {}
     suite_state, suite_error = "running", None
     def save():
         server_state = http.snapshot() if http is not None else {"held_responses": {}, "http_requests": {}}
@@ -155,6 +177,7 @@ def main() -> None:
             "source_tree": source_tree, "binary": binary, "state": suite_state, "error": suite_error,
             "qualification": "automated-real-CEF-loopback", "physical_windows_terminal": False,
             "lifecycle_cycles_requested": args.lifecycle_cycles,
+            "interaction_fixture_sha256": interaction_fixtures,
             **server_state, "results": results}, indent=2) + "\n", encoding="utf-8")
 
     def verify_identity(identity):
@@ -187,6 +210,45 @@ def main() -> None:
                     supervisor = record["probe"]["private_supervisor"]
                     assert supervisor["worker_exit"] == 0 and supervisor["process_tree_reaped"] and supervisor["profile_removed"]
                     assert not supervisor["forced_descendants"] and not record["probe"]["profile_cleanup_deferred"]
+                if scenario == "navigation":
+                    nav = record["probe"]["navigation_recovery"]
+                    assert record["probe"]["verified_page_transitions"] == 8, "navigation transition count differs"
+                    assert nav["attempted"] and nav["observations"] > 0 and nav["previous_error_code"] != 0
+                    assert all(nav[key] for key in ("title_matches", "address_matches", "load_complete",
+                                                   "idle", "error_text_empty", "failed_url_empty"))
+                    assert nav["http_status"] == 200 and nav["error_code"] == 0
+                    if nav["used_visible_entry"]:
+                        assert nav["raw_load_end_status"] == 0 and nav["visible_entry_status"] == 200
+                        assert nav["visible_entry_valid"] and nav["visible_entry_matches_main_frame"]
+                    else:
+                        assert nav["raw_load_end_status"] == 200
+
+                    assert http.snapshot()["http_requests"].get("/recovered", 0) == 1, "expected exactly one recovery request"
+                if scenario == "interaction":
+                    evidence = record["probe"]["interaction"]
+                    assert all(evidence[key] for key in (
+                        "ready", "outside_release", "capture_cancelled", "lost_release_recovered",
+                        "double_click_selection",
+                        "focused_frame_selection", "focused_frame_typing", "focused_frame_undo",
+                        "focused_frame_redo", "input_rejected_after_close")), "native interaction gate incomplete"
+                    assert evidence["mappings_verified"] == 4 and len(evidence["mappings"]) == 4
+                    expected_geometry = ((80, 40, 0.5), (81, 23, 0.61), (103, 37, 0.37), (127, 43, 0.73))
+                    previous_generation = 0
+                    for observed, expected in zip(evidence["mappings"], expected_geometry):
+                        assert (observed["columns"], observed["rows"], observed["cell_aspect"]) == expected
+                        assert observed["matched"] and observed["expected_x"] == observed["observed_x"]
+                        assert observed["expected_y"] == observed["observed_y"]
+                        assert observed["geometry_generation"] > previous_generation
+                        previous_generation = observed["geometry_generation"]
+                    assert evidence["repeated_navigation_cycles"] == 3 and record["probe"]["verified_page_transitions"] == 7
+                    assert evidence["pointer_events"] > 12 and evidence["keyboard_events"] == 1
+                    assert evidence["source_generation_after"] > evidence["source_generation_before"] > 0
+                    edited = evidence["editing_observed"]
+                    assert edited["dc"] == 1 and edited["s"] == 1 and edited["fs"] == 1 and edited["fv"] == 2
+                    assert edited["fi"] == edited["ft"] == 3 and edited["fu"] == edited["fd"] == 1
+                    assert edited["ut"] == 0 and evidence["last_observed"]["fv"] == 1
+                    assert http.snapshot()["http_requests"].get("/interaction.html", 0) == 4
+                    assert http.snapshot()["http_requests"].get("/interaction-frame.html", 0) == 4
                 if scenario.startswith("lifecycle-"):
                     assert record["probe"]["probe_stage"] == "complete" and record["probe"]["phase_reached"]
                     assert record["probe"]["lifecycle_phase"] == scenario.removeprefix("lifecycle-")
@@ -210,6 +272,10 @@ def main() -> None:
     try:
         save()
         reports.mkdir(exist_ok=True)
+        interaction_fixtures.update({
+            name: file_sha256(ROOT / "fixtures/runtime" / name)
+            for name in ("interaction.html", "interaction-frame.html")
+        })
         source = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
         source_tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=ROOT, text=True).strip()
         binary["sha256"] = file_sha256(exe)
@@ -296,15 +362,34 @@ def main() -> None:
                     save()
             run("after-ownership-release", "storage-read", ["--profile", a])
             run("navigation-history-reload-stop-recovery", "navigation", ["--private"])
-            run("popup-permission-denial", "policies", ["--private"])
+            run("native-interaction-coordinate-capture-editing", "interaction", ["--private"])
+            policy = run("popup-permission-denial", "policies", ["--private"])
+            probe = policy["probe"]
+            assert all(probe[key] for key in ("policy_hover_observed", "policy_press_observed", "policy_click_observed")), "policy trusted gesture incomplete"
+            assert probe["policy_results"] == dict.fromkeys(("popup", "notification", "geolocation", "media"), "denied"), "page did not observe four explicit denials"
+            assert all(probe[key] > 0 for key in ("denied_popups", "denied_permissions", "denied_media")), "host denial callbacks missing"
+            assert http.snapshot()["http_requests"].get("/popup", 0) == 0, "denied popup reached server"
+            save()
             fallback = temp / "chromium-default-downloads"
             fallback.mkdir()
-            run("download-default-denial", "download-deny", ["--private", "--default-download-directory", fallback])
+            before = http.snapshot()["http_requests"].get("/download", 0)
+            denied = run("download-default-denial", "download-deny", ["--private", "--default-download-directory", fallback])
+            denied["download_http_requests"] = http.snapshot()["http_requests"].get("/download", 0) - before
+            assert all(denied["probe"][key] for key in ("download_hover_observed", "download_press_observed", "download_click_observed"))
+            assert denied["probe"]["denied_downloads"] > 0 and denied["probe"]["completed_downloads"] == 0
             assert not any(fallback.rglob("*")), "denied download wrote to Chromium's bounded default destination"
-            run("download-controlled-destination", "download-allow", ["--private", "--downloads", download])
+            before = http.snapshot()["http_requests"].get("/download", 0)
+            allowed = run("download-controlled-destination", "download-allow", ["--private", "--downloads", download])
+            allowed["download_http_requests"] = http.snapshot()["http_requests"].get("/download", 0) - before
+            assert all(allowed["probe"][key] for key in ("download_hover_observed", "download_press_observed", "download_click_observed"))
+            assert allowed["probe"]["completed_downloads"] == 1 and allowed["probe"]["denied_downloads"] == 0
+            assert allowed["download_http_requests"] == 1, "controlled fixture did not issue exactly one download request"
+            save()
             files = sorted(p for p in download.rglob("*") if p.is_file())
             assert len(files) == 1 and files[0].name == "download.bin" and files[0].read_bytes() == PAYLOAD, "download bytes/path do not match controlled destination"
             results.append({"name": "download-byte-integrity", "passed": True, "bytes": len(PAYLOAD), "remote_filename_ignored": True})
+            creative = run("creative-capabilities", "creative", ["--private"])
+            assert creative["probe"]["creative_result"].startswith("canvas=pass;video=pass;audio=pass;")
             run("untrusted-TLS", "tls", ["--private"], base=secure)
             phases = ["ready", "before-created", "navigation-requested", "held-load", "resize-requested"] * 2
             for index, phase in enumerate(phases[:args.lifecycle_cycles]):

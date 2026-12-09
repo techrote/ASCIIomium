@@ -5,11 +5,13 @@
 #include "browser/bounded_text.h"
 
 #include <algorithm>
+#include <cmath>
 #include <utility>
 
 #include "browser/fixture_observation.h"
 #include "include/cef_browser.h"
 #include "include/cef_frame.h"
+#include "include/cef_navigation_entry.h"
 
 namespace asciiomium::browser {
 namespace {
@@ -115,9 +117,14 @@ void OsrClient::ResetMainNavigationState() {
     std::lock_guard lock(load_error_mutex_);
     load_error_text_.clear();
     failed_url_.clear();
+    http_status_evidence_ = {};
   }
+  find_query_.clear();
   std::lock_guard lock(display_mutex_);
   status_.notice.clear();
+  status_.find_active = false;
+  status_.find_final = false;
+  status_.find_identifier = status_.find_count = status_.find_ordinal = -1;
   ++status_.revision;
 }
 
@@ -132,11 +139,58 @@ void OsrClient::OnLoadStart(CefRefPtr<CefBrowser>,
 void OsrClient::OnLoadEnd(CefRefPtr<CefBrowser>,
                           CefRefPtr<CefFrame> frame,
                           int http_status_code) {
-  if (!frame->IsMain()) {
-    return;
+  if (!frame || !frame->IsMain()) return;
+  callback_state_->Diagnostic([&] {
+    {
+      std::lock_guard lock(load_error_mutex_);
+      http_status_evidence_ = {};
+      http_status_evidence_.on_load_end = http_status_code;
+      http_status_evidence_.load_complete = true;
+      http_status_evidence_.load_error = load_error_code();
+    }
+    http_status_code_.store(http_status_code, std::memory_order_release);
+    load_complete_.store(true, std::memory_order_release);
+  });
+}
+
+NavigationHttpStatus OsrClient::http_status_evidence() const {
+  std::lock_guard lock(load_error_mutex_);
+  return http_status_evidence_;
+}
+
+void OsrClient::RefreshNavigationHttpStatus(CefRefPtr<CefBrowser> browser) {
+  // UI thread, only after OnLoadingStateChange(false). CEF's OnLoadEnd status
+  // comes from RenderFrameHost::GetLastResponseHead and can legitimately be 0.
+  // The visible navigation entry has Chromium's actual response status. Read
+  // it immediately, bind it to the completed main frame, and retain scalars.
+  auto observed = http_status_evidence();
+  observed.visible_entry = 0;
+  observed.entry_valid = false;
+  observed.entry_matches_main_frame = false;
+  observed.load_complete = load_complete();
+  observed.idle = true;
+  observed.load_error = load_error_code();
+  if (!closing_ && !closed() && browser && observed.load_complete &&
+      observed.load_error == 0) {
+    const auto frame = browser->GetMainFrame();
+    const auto entry = browser->GetHost()->GetVisibleNavigationEntry();
+    if (frame && frame->IsMain() && entry && entry->IsValid()) {
+      observed.entry_valid = true;
+      observed.visible_entry = entry->GetHttpStatusCode();
+      const auto entry_url = entry->GetURL();
+      const auto frame_url = frame->GetURL();
+      observed.entry_matches_main_frame =
+          !entry_url.empty() && entry_url.length() <= 8192 &&
+          frame_url.length() <= 8192 &&
+          Utf16View(entry_url) == Utf16View(frame_url);
+    }
   }
-  http_status_code_.store(http_status_code, std::memory_order_release);
-  load_complete_.store(true, std::memory_order_release);
+  const int effective = ResolveNavigationHttpStatus(observed);
+  {
+    std::lock_guard lock(load_error_mutex_);
+    http_status_evidence_ = observed;
+  }
+  http_status_code_.store(effective, std::memory_order_release);
 }
 
 void OsrClient::OnLoadError(CefRefPtr<CefBrowser>,
@@ -201,6 +255,7 @@ bool OsrClient::OnConsoleMessage(CefRefPtr<CefBrowser>,
 }
 
 bool OsrClient::Resize(int width, int height) {
+  if (closing_ || callback_failed()) return false;
   const int next_width = std::max(1, width);
   const int next_height = std::max(1, height);
   const int previous_width = width_.load(std::memory_order_relaxed);
@@ -219,14 +274,14 @@ bool OsrClient::Resize(int width, int height) {
 }
 
 void OsrClient::SetFocus(bool focused) {
-  if (browser_) {
+  if (browser_ && !closing_ && !callback_failed()) {
     browser_->GetHost()->SetFocus(focused);
   }
 }
 
 std::size_t OsrClient::SendKeyEvents(
     const std::vector<CefKeyEvent>& events) {
-  if (!browser_) {
+  if (!browser_ || closing_ || callback_failed()) {
     return 0;
   }
   for (const auto& event : events) {
@@ -236,14 +291,14 @@ std::size_t OsrClient::SendKeyEvents(
 }
 
 bool OsrClient::SendPointerEvent(const CefPointerDispatch& dispatch) {
-  if (!browser_) {
+  if (!browser_ || closing_ || callback_failed()) {
     return false;
   }
 
   auto host = browser_->GetHost();
   switch (dispatch.kind) {
     case CefPointerDispatchKind::Move:
-      host->SendMouseMoveEvent(dispatch.event, false);
+      host->SendMouseMoveEvent(dispatch.event, dispatch.mouse_leave);
       return true;
 
     case CefPointerDispatchKind::Click: {
@@ -299,7 +354,7 @@ std::string OsrClient::LatestFixtureObservation() const {
 }
 
 bool OsrClient::ExecuteMainFrameJavaScript(std::string_view code) {
-  if (!browser_) {
+  if (!browser_ || closing_ || callback_failed()) {
     return false;
   }
   const auto frame = browser_->GetMainFrame();
@@ -338,7 +393,7 @@ void OsrClient::Notice(std::string_view message) noexcept {
 }
 
 bool OsrClient::Navigate(const BrowserCommand& command) {
-  if (!browser_ || closing_) return false;
+  if (!browser_ || closing_ || callback_failed()) return false;
   switch (command.action) {
     case BrowserAction::Open:
       if (!IsAllowedNavigation(command.argument)) return false;
@@ -350,20 +405,161 @@ bool OsrClient::Navigate(const BrowserCommand& command) {
     case BrowserAction::Reload: browser_->Reload(); break;
     case BrowserAction::HardReload: browser_->ReloadIgnoreCache(); break;
     case BrowserAction::Stop: browser_->StopLoad(); break;
+    case BrowserAction::Repaint: {
+      // The shared admission guard above rejects pre-create, closing and failed
+      // clients. Acceptance means a real CEF view invalidation was requested;
+      // callers must still wait for a newer OnPaint generation.
+      const auto host = browser_->GetHost();
+      if (!host) return false;
+      host->Invalidate(PET_VIEW);
+      break;
+    }
+    case BrowserAction::Help:
+      Notice("open/back/forward/reload | find/next/prev/clear | zoom-in/out/reset | copy/cut/paste/select-all/undo/redo | render | perf");
+      break;
+    case BrowserAction::Find:
+    case BrowserAction::FindNext:
+    case BrowserAction::FindPrevious: {
+      auto host = browser_->GetHost();
+      if (!host) return false;
+      const bool initial = command.action == BrowserAction::Find;
+      if (initial) {
+        // Validate direct callers as well as the command row. Stop any earlier
+        // search before beginning this one; never log the query.
+        if (command.argument.empty() ||
+            command.argument.size() > BrowserCommands::kMaximumFindBytes ||
+            std::any_of(command.argument.begin(), command.argument.end(),
+                        [](unsigned char ch) { return ch < 0x20 || ch == 0x7f; }))
+          return false;
+        {
+          std::lock_guard lock(display_mutex_);
+          status_.find_active = false;
+        }
+        host->StopFinding(true);
+        find_query_ = command.argument;
+      }
+      if (find_query_.empty()) { Notice("Use find TEXT first."); break; }
+      {
+        std::lock_guard lock(display_mutex_);
+        status_.find_active = true;
+        status_.find_final = false;
+        if (initial) status_.find_count = status_.find_ordinal = -1;
+        ++status_.find_requests;
+        ++status_.revision;
+      }
+      Notice("Finding...");
+      host->Find(find_query_, command.action != BrowserAction::FindPrevious,
+                 false, !initial);
+      break;
+    }
+    case BrowserAction::FindClear: {
+      auto host = browser_->GetHost();
+      if (!host) return false;
+      find_query_.clear();
+      {
+        std::lock_guard lock(display_mutex_);
+        status_.find_active = false;
+        status_.find_final = false;
+        status_.find_count = status_.find_ordinal = -1;
+        ++status_.revision;
+      }
+      host->StopFinding(true);
+      Notice("Find cleared.");
+      break;
+    }
+    case BrowserAction::ZoomIn:
+    case BrowserAction::ZoomOut:
+    case BrowserAction::ZoomReset: {
+      auto host = browser_->GetHost();
+      if (!host) return false;
+      const auto action = command.action == BrowserAction::ZoomIn
+          ? CEF_ZOOM_COMMAND_IN : (command.action == BrowserAction::ZoomOut
+          ? CEF_ZOOM_COMMAND_OUT : CEF_ZOOM_COMMAND_RESET);
+      const bool allowed = host->CanZoom(action);
+      if (allowed) host->Zoom(action);
+      const double level = host->GetZoomLevel();
+      {
+        std::lock_guard lock(display_mutex_);
+        if (allowed) ++status_.zoom_requests;
+        status_.zoom_observed = std::isfinite(level);
+        status_.zoom_level = status_.zoom_observed ? level : 0.0;
+        ++status_.revision;
+      }
+      Notice(allowed ? "Browser zoom changed." : "Browser zoom limit/default.");
+      break;
+    }
+    case BrowserAction::Copy:
+    case BrowserAction::Cut:
+    case BrowserAction::Paste:
+    case BrowserAction::SelectAll:
+    case BrowserAction::Undo:
+    case BrowserAction::Redo: {
+      // Explicit user command only. Let CEF perform normal focused-frame
+      // editing operations; do not read the clipboard or change permissions.
+      const auto frame = browser_->GetFocusedFrame();
+      if (!frame) return false;
+      switch (command.action) {
+        case BrowserAction::Copy: frame->Copy(); break;
+        case BrowserAction::Cut: frame->Cut(); break;
+        case BrowserAction::Paste: frame->Paste(); break;
+        case BrowserAction::SelectAll: frame->SelectAll(); break;
+        case BrowserAction::Undo: frame->Undo(); break;
+        case BrowserAction::Redo: frame->Redo(); break;
+        default: break;
+      }
+      {
+        std::lock_guard lock(display_mutex_);
+        ++status_.editing_requests;
+        ++status_.revision;
+      }
+      Notice("Editing command sent to Chromium.");
+      break;
+    }
     default: return false;
   }
   return true;
 }
 
-void OsrClient::OnLoadingStateChange(CefRefPtr<CefBrowser>, bool loading,
+void OsrClient::OnFindResult(CefRefPtr<CefBrowser> browser, int identifier,
+                             int count, const CefRect&, int ordinal, bool final) {
+  callback_state_->Diagnostic([&] {
+    if (!browser_ || !browser || !browser_->IsSame(browser) || closing_) return;
+    int matches = -1, active = -1;
+    {
+      std::lock_guard lock(display_mutex_);
+      if (!status_.find_active || identifier < status_.find_identifier) return;
+      status_.find_identifier = identifier;
+      if (count >= 0) status_.find_count = count;
+      if (ordinal >= 0) status_.find_ordinal = ordinal;
+      status_.find_final = final;
+      ++status_.find_notifications;
+      ++status_.revision;
+      matches = status_.find_count;
+      active = status_.find_ordinal;
+    }
+    // The pinned CEF find_handler_unittest.cc expects zero-based ordinals
+    // (including 0 for the unique match and 0 for no matches). Preserve
+    // the raw callback in evidence, but display a one-based position only
+    // for an in-range match. Do not turn absent or invalid data into a hit.
+    if (matches >= 0) {
+      const auto position = matches == 0 ? std::string("0")
+          : active >= 0 && active < matches ? std::to_string(active + 1) : std::string("?");
+      Notice("Find " + position + "/" +
+             std::to_string(matches) + (final ? "" : " (searching)"));
+    }
+  });
+}
+
+void OsrClient::OnLoadingStateChange(CefRefPtr<CefBrowser> browser, bool loading,
                                     bool back, bool forward) {
-  {
+  callback_state_->Diagnostic([&] {
+    if (!loading) RefreshNavigationHttpStatus(browser);
     std::lock_guard lock(display_mutex_);
     status_.loading = loading;
     status_.can_go_back = back;
     status_.can_go_forward = forward;
     ++status_.revision;
-  }
+  });
 }
 
 void OsrClient::OnAddressChange(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame,

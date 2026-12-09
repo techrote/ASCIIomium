@@ -12,14 +12,14 @@ void AppendColor(std::string* output,
                  const render::TerminalColor& color,
                  bool foreground) {
   if (color.is_indexed()) {
-    *output += foreground ? BuildIndexedForeground(color.index)
-                          : BuildIndexedBackground(color.index);
+    if (foreground) AppendIndexedForeground(*output, color.index);
+    else AppendIndexedBackground(*output, color.index);
     return;
   }
 
   const auto rgb = color.rgb;
-  *output += foreground ? BuildRgbForeground(rgb.r, rgb.g, rgb.b)
-                        : BuildRgbBackground(rgb.r, rgb.g, rgb.b);
+  if (foreground) AppendRgbForeground(*output, rgb.r, rgb.g, rgb.b);
+  else AppendRgbBackground(*output, rgb.r, rgb.g, rgb.b);
 }
 
 [[nodiscard]] bool IsUnicodeScalar(char32_t codepoint) noexcept {
@@ -30,32 +30,36 @@ void AppendColor(std::string* output,
 }  // namespace
 
 std::string EncodeUtf8(char32_t codepoint) {
+  std::string output;
+  AppendUtf8(output, codepoint);
+  return output;
+}
+
+void AppendUtf8(std::string& output, char32_t codepoint) {
   if (!IsUnicodeScalar(codepoint)) {
     throw std::invalid_argument("terminal glyph is not a Unicode scalar value");
   }
 
-  std::string output;
   if (codepoint <= 0x7F) {
     output.push_back(static_cast<char>(codepoint));
-    return output;
+    return;
   }
   if (codepoint <= 0x7FF) {
     output.push_back(static_cast<char>(0xC0 | (codepoint >> 6)));
     output.push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
-    return output;
+    return;
   }
   if (codepoint <= 0xFFFF) {
     output.push_back(static_cast<char>(0xE0 | (codepoint >> 12)));
     output.push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3F)));
     output.push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
-    return output;
+    return;
   }
 
   output.push_back(static_cast<char>(0xF0 | (codepoint >> 18)));
   output.push_back(static_cast<char>(0x80 | ((codepoint >> 12) & 0x3F)));
   output.push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3F)));
   output.push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
-  return output;
 }
 
 FullFrameEmission SerializeFullFrame(const render::TerminalFrame& frame) {
@@ -78,7 +82,7 @@ FullFrameEmission SerializeFullFrame(const render::TerminalFrame& frame) {
     if (row == 0) {
       emission.bytes += kCursorHome;
     } else {
-      emission.bytes += BuildCursorPosition(row + 1, 1);
+      AppendCursorPosition(emission.bytes, row + 1, 1);
     }
     ++emission.cursor_move_count;
 
@@ -98,7 +102,7 @@ FullFrameEmission SerializeFullFrame(const render::TerminalFrame& frame) {
         ++emission.sgr_update_count;
       }
 
-      emission.bytes += EncodeUtf8(cell.glyph);
+      AppendUtf8(emission.bytes, cell.glyph);
     }
   }
 

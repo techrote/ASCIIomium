@@ -129,8 +129,12 @@ set_target_properties(asciiomium_input PROPERTIES FOLDER "ASCIIomium")
 # Pure offline renderer. This target deliberately has no dependency on CEF,
 # Win32 terminal I/O, stdout or the terminal runtime.
 add_library(asciiomium_render STATIC
+  src/render/adaptive_glyphs.cpp
+  src/render/adaptive_glyphs.h
   src/render/color_quantizer.cpp
   src/render/color_quantizer.h
+  src/render/glyph_atlas.cpp
+  src/render/glyph_atlas.h
   src/render/halfblock_renderer.cpp
   src/render/halfblock_renderer.h
   src/render/ppm_loader.cpp
@@ -140,6 +144,10 @@ target_include_directories(asciiomium_render PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}
 target_link_libraries(asciiomium_render PUBLIC asciiomium_geometry)
 target_compile_features(asciiomium_render PUBLIC cxx_std_20)
 set_target_properties(asciiomium_render PROPERTIES FOLDER "ASCIIomium")
+
+add_library(asciiomium_render_settings STATIC src/app/render_settings.cpp src/app/render_settings.h)
+target_link_libraries(asciiomium_render_settings PUBLIC asciiomium_render)
+target_compile_features(asciiomium_render_settings PUBLIC cxx_std_20)
 
 add_library(asciiomium_benchmark_support STATIC
   src/benchmark/benchmark_result.cpp
@@ -154,6 +162,8 @@ set_target_properties(asciiomium_benchmark_support PROPERTIES FOLDER "ASCIIomium
 add_library(asciiomium_runtime STATIC
   src/runtime/frame_scheduler.cpp
   src/runtime/frame_scheduler.h
+  src/runtime/recent_performance.cpp
+  src/runtime/recent_performance.h
   src/runtime/timing_series.cpp
   src/runtime/timing_series.h
   src/runtime/process_metrics.cpp
@@ -229,14 +239,16 @@ target_link_libraries(asciiomium PRIVATE
 target_compile_features(asciiomium PRIVATE cxx_std_20)
 set_target_properties(asciiomium PROPERTIES FOLDER "ASCIIomium")
 
-add_executable(asciiomium_live src/app/live_main.cpp)
+add_executable(asciiomium_live src/app/live_main.cpp src/app/windows_glyph_atlas.cpp src/app/windows_glyph_atlas.h)
 target_link_libraries(asciiomium_live PRIVATE
+  asciiomium_render_settings
   asciiomium_build_info
   asciiomium_resources
   asciiomium_browser
   asciiomium_render
   asciiomium_runtime
-  asciiomium_terminal)
+  asciiomium_terminal
+  Gdi32)
 target_compile_features(asciiomium_live PRIVATE cxx_std_20)
 target_compile_definitions(asciiomium_live PRIVATE
   __STDC_CONSTANT_MACROS
@@ -277,7 +289,7 @@ target_compile_definitions(asciiomium_benchmark PRIVATE NOMINMAX WIN32_LEAN_AND_
 set_target_properties(asciiomium_benchmark PROPERTIES FOLDER "Tools")
 
 add_executable(asciiomium_cef_capture tools/cef_capture.cpp)
-target_link_libraries(asciiomium_cef_capture PRIVATE asciiomium_browser asciiomium_resources)
+target_link_libraries(asciiomium_cef_capture PRIVATE asciiomium_browser asciiomium_resources asciiomium_build_info)
 target_compile_features(asciiomium_cef_capture PRIVATE cxx_std_20)
 target_compile_definitions(asciiomium_cef_capture PRIVATE
   __STDC_CONSTANT_MACROS
@@ -347,8 +359,48 @@ asciiomium_stage_cef_browser_runtime(asciiomium_live)
 asciiomium_stage_cef_browser_runtime(asciiomium_cef_capture)
 asciiomium_stage_cef_browser_runtime(asciiomium_runtime_probe)
 
+
+# Independent Renaissance oracles consume production pixels/cells but implement
+# their own decoding and receipt checks. They are not packaged as browser APIs.
+add_executable(asciiomium_adaptive_probe tools/adaptive_native_probe.cpp)
+target_link_libraries(asciiomium_adaptive_probe PRIVATE asciiomium_render)
+target_compile_features(asciiomium_adaptive_probe PRIVATE cxx_std_20)
+target_include_directories(asciiomium_adaptive_probe PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+add_dependencies(asciiomium_adaptive_probe asciiomium_refresh_build_identity)
+set_target_properties(asciiomium_adaptive_probe PROPERTIES FOLDER "Tools")
+
+add_executable(asciiomium_vt_corpus tools/vt_corpus.cpp)
+target_link_libraries(asciiomium_vt_corpus PRIVATE asciiomium_terminal asciiomium_render)
+target_compile_features(asciiomium_vt_corpus PRIVATE cxx_std_20)
+set_target_properties(asciiomium_vt_corpus PROPERTIES FOLDER "Tools")
+
+add_executable(asciiomium_vt_throughput_benchmark tools/vt_throughput_benchmark.cpp)
+target_link_libraries(asciiomium_vt_throughput_benchmark PRIVATE asciiomium_terminal asciiomium_render asciiomium_runtime)
+target_compile_features(asciiomium_vt_throughput_benchmark PRIVATE cxx_std_20)
+set_target_properties(asciiomium_vt_throughput_benchmark PROPERTIES FOLDER "Tools")
+
 enable_testing()
+add_executable(navigation_status_tests tests/navigation_status_test.cpp)
+target_include_directories(navigation_status_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_features(navigation_status_tests PRIVATE cxx_std_20)
+add_test(NAME navigation_status COMMAND "$<TARGET_FILE:navigation_status_tests>")
+add_executable(adaptive_glyph_tests tests/adaptive_glyph_test.cpp)
+target_link_libraries(adaptive_glyph_tests PRIVATE asciiomium_render)
+add_test(NAME adaptive_glyph COMMAND "$<TARGET_FILE:adaptive_glyph_tests>")
+add_executable(render_settings_tests tests/render_settings_test.cpp)
+target_link_libraries(render_settings_tests PRIVATE asciiomium_render_settings)
+add_test(NAME render_settings COMMAND "$<TARGET_FILE:render_settings_tests>")
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
+add_test(NAME vt_independent_decoder
+  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/verify_vt_replay.py" --self-test)
+add_test(NAME vt_replay_negative_controls
+  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/vt_replay_negative_test.py")
+add_test(NAME live_throughput_contract
+  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/live_throughput_test.py")
+add_test(NAME adaptive_native_probe
+  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/adaptive_native_probe_test.py"
+    --probe "$<TARGET_FILE:asciiomium_adaptive_probe>")
+set_tests_properties(adaptive_native_probe PROPERTIES TIMEOUT 120)
 add_test(NAME runtime_process_evidence
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime_process_test.py")
 set_tests_properties(runtime_process_evidence PROPERTIES TIMEOUT 60)
@@ -552,3 +604,9 @@ target_link_libraries(asciiomium_telemetry_overhead PRIVATE asciiomium_runtime)
 target_compile_features(asciiomium_telemetry_overhead PRIVATE cxx_std_20)
 set_target_properties(asciiomium_telemetry_overhead PROPERTIES FOLDER "Tools")
 
+
+add_executable(recent_performance_tests tests/recent_performance_test.cpp)
+target_link_libraries(recent_performance_tests PRIVATE asciiomium_runtime)
+target_compile_features(recent_performance_tests PRIVATE cxx_std_20)
+set_target_properties(recent_performance_tests PROPERTIES FOLDER "Tests")
+add_test(NAME recent_performance COMMAND "$<TARGET_FILE:recent_performance_tests>")

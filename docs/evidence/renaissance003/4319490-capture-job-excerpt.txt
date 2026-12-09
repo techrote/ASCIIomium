@@ -1,0 +1,14 @@
+2026-12-09T00:09:07.1166798Z 100% tests passed, 0 tests failed out of 35
+2026-12-09T00:09:10.5310786Z CEF OSR capture passed: 800x450 BGRA, paints=3, generation=3, post_load_baseline=2, rgb_span=255, alpha=255..255, popup_paints=0
+2026-12-09T00:11:52.9664147Z 100% tests passed, 0 tests failed out of 35
+2026-12-09T00:11:54.2552460Z ##[group]Run .\build\bin\RELEASE\asciiomium_cef_capture.exe `
+2026-12-09T00:11:54.2552765Z [36;1m.\build\bin\RELEASE\asciiomium_cef_capture.exe `[0m
+2026-12-09T00:11:54.2552952Z [36;1m  --fixture motion-scroll `[0m
+2026-12-09T00:11:54.2553110Z [36;1m  --width 640 --height 360 `[0m
+2026-12-09T00:11:54.2553296Z [36;1m  --frame-rate 30 --min-paints 6 --timeout-ms 20000 `[0m
+2026-12-09T00:11:54.2553515Z [36;1m  --output .\build\cef-motion-release.bmp `[0m
+2026-12-09T00:11:54.2553702Z [36;1m  --report .\build\cef-motion-release.json[0m
+2026-12-09T00:11:54.2576717Z shell: C:\Program Files\PowerShell\7\pwsh.EXE -command ". '{0}'"
+2026-12-09T00:11:54.2576906Z ##[endgroup]
+2026-12-09T00:11:54.5930385Z CEF capture did not reach the requested state load_error=0 paints=0 generation=0 post_load_baseline=0 size=0x0 rgb_span=4294967041 min_rgb_span=0
+2026-12-09T00:11:54.9079377Z ##[error]Process completed with exit code 1.

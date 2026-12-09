@@ -33,6 +33,22 @@ void AppendUtf8(std::string& out, char32_t cp) {
 }
 }  // namespace
 
+namespace {
+std::size_t PreviousScalar(std::string_view text, std::size_t cursor) {
+  if (cursor == 0) return 0;
+  --cursor;
+  while (cursor > 0 && (static_cast<unsigned char>(text[cursor]) & 0xc0) == 0x80) --cursor;
+  return cursor;
+}
+
+std::size_t NextScalar(std::string_view text, std::size_t cursor) {
+  if (cursor >= text.size()) return text.size();
+  ++cursor;
+  while (cursor < text.size() && (static_cast<unsigned char>(text[cursor]) & 0xc0) == 0x80) ++cursor;
+  return cursor;
+}
+}  // namespace
+
 bool IsAllowedNavigation(std::string_view url) {
   if (url.empty() || url.size() > 8192) return false;
   for (const unsigned char c : url) {
@@ -90,13 +106,49 @@ BrowserCommand BrowserCommands::Parse(std::string_view text) {
   if (text == "status") return {BrowserAction::Status, {}, {}};
   if (text == "repaint") return {BrowserAction::Repaint, {}, {}};
   if (text == "quit") return {BrowserAction::Quit, {}, {}};
+  if (text == "help") return {BrowserAction::Help, {}, {}};
+  if (text == "find-next") return {BrowserAction::FindNext, {}, {}};
+  if (text == "find-prev") return {BrowserAction::FindPrevious, {}, {}};
+  if (text == "find-clear") return {BrowserAction::FindClear, {}, {}};
+  if (text == "zoom-in") return {BrowserAction::ZoomIn, {}, {}};
+  if (text == "zoom-out") return {BrowserAction::ZoomOut, {}, {}};
+  if (text == "zoom-reset") return {BrowserAction::ZoomReset, {}, {}};
+  if (text == "copy") return {BrowserAction::Copy, {}, {}};
+  if (text == "cut") return {BrowserAction::Cut, {}, {}};
+  if (text == "paste") return {BrowserAction::Paste, {}, {}};
+  if (text == "select-all") return {BrowserAction::SelectAll, {}, {}};
+  if (text == "undo") return {BrowserAction::Undo, {}, {}};
+  if (text == "redo") return {BrowserAction::Redo, {}, {}};
+  if (text == "perf") return {BrowserAction::Diagnostics, {}, {}};
+  if (text == "render" || text.starts_with("render ")) {
+    text.remove_prefix(6);
+    while (!text.empty() && text.front() == ' ') text.remove_prefix(1);
+    if (text.size() > kMaximumBytes ||
+        std::any_of(text.begin(), text.end(), [](unsigned char c) {
+          return c < 0x20 || c == 0x7f;
+        })) {
+      return {BrowserAction::None, {}, "Render settings contain invalid or excessive text."};
+    }
+    return {BrowserAction::RenderSettings, std::string(text), {}};
+  }
+  if (text == "find" || text.starts_with("find ")) {
+    text.remove_prefix(4);
+    while (!text.empty() && text.front() == ' ') text.remove_prefix(1);
+    if (text.empty() || text.size() > kMaximumFindBytes ||
+        std::any_of(text.begin(), text.end(), [](unsigned char c) {
+          return c < 0x20 || c == 0x7f;
+        })) {
+      return {BrowserAction::None, {}, "Find requires 1..512 bytes of text."};
+    }
+    return {BrowserAction::Find, std::string(text), {}};
+  }
   if (text.starts_with("open ")) {
     text.remove_prefix(5);
     while (!text.empty() && text.front() == ' ') text.remove_prefix(1);
     if (IsAllowedNavigation(text)) return {BrowserAction::Open, std::string(text), {}};
     return {BrowserAction::None, {}, "Open requires http://, https://, file:/// or about:blank"};
   }
-  return {BrowserAction::None, {}, "Commands: open URL | back | forward | reload | hard-reload | stop | status | repaint | quit"};
+  return {BrowserAction::None, {}, "Unknown command. Type help; see --help for the complete command list."};
 }
 
 bool BrowserCommands::Handle(const input::KeyboardEvent& event,
@@ -113,28 +165,111 @@ bool BrowserCommands::Handle(const input::KeyboardEvent& event,
   }
   if (chord && (event.codepoint == U'o' || event.codepoint == U'O')) {
     active_ = !active_;
-    text_.clear();
+    ClearEditor();
     return true;
   }
   if (!active_) return false;
   if (event.key == KeyCode::Escape) {
     active_ = false;
-    text_.clear();
+    ClearEditor();
   } else if (event.key == KeyCode::Enter) {
     *command = Parse(text_);
+    if (command->error.empty() && command->action != BrowserAction::None) Remember();
     active_ = false;
-    text_.clear();
-  } else if (event.key == KeyCode::Backspace && !text_.empty()) {
-    auto last = text_.size() - 1;
-    while (last > 0 && (static_cast<unsigned char>(text_[last]) & 0xc0) == 0x80) --last;
-    text_.resize(last);
+    ClearEditor();
+  } else if (event.key == KeyCode::Backspace && cursor_ > 0) {
+    const auto previous = PreviousScalar(text_, cursor_);
+    text_.erase(previous, cursor_ - previous);
+    cursor_ = previous;
+  } else if (event.key == KeyCode::Delete && cursor_ < text_.size()) {
+    text_.erase(cursor_, NextScalar(text_, cursor_) - cursor_);
+  } else if (event.key == KeyCode::ArrowLeft) {
+    cursor_ = PreviousScalar(text_, cursor_);
+  } else if (event.key == KeyCode::ArrowRight) {
+    cursor_ = NextScalar(text_, cursor_);
+  } else if (event.key == KeyCode::Home) {
+    cursor_ = 0;
+  } else if (event.key == KeyCode::End) {
+    cursor_ = text_.size();
+  } else if (event.key == KeyCode::ArrowUp) {
+    Recall(true);
+  } else if (event.key == KeyCode::ArrowDown) {
+    Recall(false);
+  } else if (event.kind == KeyboardEventKind::Key && event.key == KeyCode::Character &&
+             HasModifier(event.modifiers, kModifierControl) && !HasModifier(event.modifiers, kModifierAlt)) {
+    switch (event.codepoint) {
+      case U'a': case U'A': cursor_ = 0; break;
+      case U'e': case U'E': cursor_ = text_.size(); break;
+      case U'u': case U'U': text_.erase(0, cursor_); cursor_ = 0; break;
+      case U'k': case U'K': text_.erase(cursor_); break;
+      case U'w': case U'W': {
+        auto first = cursor_;
+        while (first > 0 && text_[first - 1] == ' ') --first;
+        while (first > 0 && text_[first - 1] != ' ') first = PreviousScalar(text_, first);
+        text_.erase(first, cursor_ - first);
+        cursor_ = first;
+        break;
+      }
+      default: break;
+    }
   } else if (event.kind == KeyboardEventKind::Text &&
              !HasModifier(event.modifiers, kModifierControl) &&
              !HasModifier(event.modifiers, kModifierAlt)) {
     std::string encoded;
     AppendUtf8(encoded, event.codepoint);
-    if (text_.size() + encoded.size() <= kMaximumBytes) text_ += encoded;
+    if (text_.size() + encoded.size() <= kMaximumBytes) {
+      text_.insert(cursor_, encoded);
+      cursor_ += encoded.size();
+    }
   }
   return true;
+}
+
+void BrowserCommands::ClearEditor() {
+  text_.clear();
+  cursor_ = 0;
+  history_index_ = history_.size();
+  draft_.clear();
+}
+
+void BrowserCommands::Remember() {
+  if (text_.empty() || (!history_.empty() && history_.back() == text_)) return;
+  if (history_.size() == kMaximumHistoryEntries) history_.erase(history_.begin());
+  history_.push_back(text_);
+}
+
+void BrowserCommands::Recall(bool previous) {
+  if (previous) {
+    if (history_index_ == 0) return;
+    if (history_index_ == history_.size()) draft_ = text_;
+    text_ = history_[--history_index_];
+  } else {
+    if (history_index_ == history_.size()) return;
+    ++history_index_;
+    text_ = history_index_ == history_.size() ? draft_ : history_[history_index_];
+  }
+  cursor_ = text_.size();
+}
+
+std::string BrowserCommands::DisplayText(std::size_t maximum_cells) const {
+  if (maximum_cells == 0) return {};
+  std::string visible;
+  visible.reserve(text_.size() + 1);
+  std::size_t cursor_cell = 0;
+  for (std::size_t i = 0; i < text_.size(); i = NextScalar(text_, i)) {
+    if (i == cursor_) cursor_cell = visible.size();
+    const auto ch = static_cast<unsigned char>(text_[i]);
+    visible += ch >= 0x20 && ch < 0x7f ? static_cast<char>(ch) : '?';
+  }
+  if (cursor_ == text_.size()) cursor_cell = visible.size();
+  visible.insert(cursor_cell, 1, '|');
+  if (visible.size() <= maximum_cells) return visible;
+  if (maximum_cells == 1) return "|";
+  const auto start = cursor_cell < maximum_cells ? 0 : cursor_cell - maximum_cells + 1;
+  auto result = visible.substr(start, maximum_cells);
+  if (start > 0 && cursor_cell != start) result.front() = '<';
+  if (start + maximum_cells < visible.size() && cursor_cell != start + maximum_cells - 1)
+    result.back() = '>';
+  return result;
 }
 }  // namespace asciiomium::browser

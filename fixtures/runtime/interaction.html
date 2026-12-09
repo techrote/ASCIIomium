@@ -1,0 +1,44 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>I003:initial</title>
+<style>
+html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#10202e;color:#d9f0ef;font:16px Consolas,monospace}
+#capture{position:absolute;left:16px;top:16px;width:200px;height:56px;font:18px Consolas,monospace;background:#b7e6d5;color:#10202e;border:2px solid #fff}
+#word{position:absolute;left:16px;top:96px;white-space:pre;font:24px/36px Consolas,monospace;user-select:text}
+iframe{position:absolute;left:16px;top:160px;width:600px;height:160px;border:0;background:#dfeced}
+#hint{position:absolute;left:240px;top:18px;right:16px;font:12px/18px Consolas,monospace;color:#a8c5d1}
+</style>
+<button id="capture">Capture / release</button>
+<div id="hint">Drag away and release, then click again.<br>Double-click a word. The field below is in a separate browser frame.</div>
+<div id="word">terminal browser native selection</div>
+<iframe id="child" src="interaction-frame.html" title="Focused-frame editing"></iframe>
+<script>
+'use strict';
+// Fixture-only observation. Reports contain bounded scalars, never selected text.
+const state={r:0,m:0,d:0,u:0,c:0,dc:0,s:0,t:0,x:0,y:0,b:0,fr:0,ff:0,fs:0,fv:0,fi:0,ft:0,fu:0,fd:0,ut:0};
+const frame=document.getElementById('child');
+let topReady=false;
+const publish=()=>{state.r=Number(topReady&&state.fr===1);document.title='I003:'+Object.entries(state).map(([k,v])=>k+'='+v).join(';');};
+const increment=k=>state[k]=Math.min(60000,state[k]+1);
+const trusted=e=>{if(e.isTrusted)return true;increment('ut');publish();return false;};
+const observe=e=>{state.x=Math.round(e.clientX);state.y=Math.round(e.clientY);state.b=e.buttons;state.t=e.target.id==='capture'?1:e.target.id==='word'?2:0;};
+document.addEventListener('pointermove',e=>{if(!trusted(e))return;increment('m');observe(e);publish();},true);
+document.addEventListener('pointerdown',e=>{if(!trusted(e))return;increment('d');observe(e);publish();},true);
+document.addEventListener('pointerup',e=>{if(!trusted(e))return;increment('u');observe(e);publish();},true);
+document.getElementById('capture').addEventListener('click',e=>{if(!trusted(e)||e.button!==0)return;increment('c');publish();});
+document.getElementById('word').addEventListener('dblclick',e=>{
+  if(!trusted(e)||e.button!==0||e.detail!==2)return;
+  increment('dc');
+  requestAnimationFrame(()=>{state.s=Number(window.getSelection().toString().trim()==='terminal');publish();});
+});
+window.addEventListener('message',e=>{
+  if(e.source!==frame.contentWindow||e.origin!==location.origin||!e.data||e.data.kind!=='I003-frame')return;
+  const keys=['fr','ff','fs','fv','fi','ft','fu','fd'];
+  if(!keys.every(k=>Number.isInteger(e.data[k])&&e.data[k]>=0&&e.data[k]<=60000))return;
+  for(const key of keys)state[key]=e.data[key];
+  publish();
+});
+const requestFrame=()=>frame.contentWindow.postMessage({kind:'I003-request'},location.origin==='null'?'*':location.origin);
+frame.addEventListener('load',requestFrame);
+requestAnimationFrame(()=>requestAnimationFrame(()=>{topReady=true;publish();requestFrame();}));
+</script>

@@ -83,6 +83,9 @@ std::string SerializeTiming(const TimingSeries* history) {
   out << ",\"p95_ms\":";
   if (history->count() > 0) Number(out, history->percentile_ms(0.95));
   else out << "null";
+  out << ",\"p99_ms\":";
+  if (history->count() > 0) Number(out, history->percentile_ms(0.99));
+  else out << "null";
   out << '}';
   return out.str();
 }
@@ -115,9 +118,13 @@ std::string SerializeTelemetry(const TelemetryReport& r) {
       << ",\"source_width\":" << c.source_width << ",\"source_height\":" << c.source_height
       << ",\"terminal_columns\":" << c.columns << ",\"terminal_rows\":" << c.rows
       << ",\"glyph_encoder\":" << Quote(c.glyph_encoder) << ",\"color_mode\":" << Quote(c.colors)
+      << ",\"quantizer\":" << Quote(c.quantizer) << ",\"dither_strength\":" << c.dither_strength
       << ",\"sampling_filter\":" << Quote(c.sampling) << ",\"fit_mode\":" << Quote(c.fit)
       << ",\"cell_aspect\":"; Number(out, c.cell_aspect);
   out << ",\"emitter\":" << Quote(c.emitter) << ",\"frame_cap_fps\":" << c.frame_cap
+      << ",\"pacing\":" << Quote(c.pacing) << ",\"adaptive_quality\":" << c.adaptive_quality
+      << ",\"settings_changes\":" << c.settings_changes
+      << ",\"configuration_scope\":" << Quote(c.settings_changes ? "final settings; timings include explicit interactive changes" : "unchanged throughout measurement")
       << ",\"cef_frame_cap_fps\":" << c.cef_frame_cap
       << ",\"full_repaint_interval_ms\":" << c.full_repaint_ms
       << ",\"terminal_output\":" << Boolean(c.terminal_output)
@@ -171,7 +178,13 @@ std::string SerializeTelemetry(const TelemetryReport& r) {
       << ",\"timing_series_storage_bytes\":" << sizeof(TimingSeries)
       << ",\"process_samples\":" << (r.process && c.timings_enabled ? 2 : 0)
       << ",\"comparison_note\":\"comparison adds a second serializer; do not treat paired runtime as normal single-mode throughput\"}"
-      << ",\"timing\":{\"conversion\":" << SerializeTiming(c.timings_enabled ? r.timings.conversion : nullptr)
+      << ",\"timing\":{\"source_acquisition\":" << SerializeTiming(c.timings_enabled ? r.timings.acquisition : nullptr)
+      << ",\"composition\":" << SerializeTiming(c.timings_enabled ? r.timings.composition : nullptr)
+      << ",\"sampling_and_fitting\":" << SerializeTiming(c.timings_enabled ? r.timings.renderer : nullptr)
+      << ",\"complete_frame\":" << SerializeTiming(c.timings_enabled ? r.timings.frame : nullptr)
+      << ",\"frame_start_interval\":" << SerializeTiming(c.timings_enabled ? r.timings.frame_interval : nullptr)
+      << ",\"stage_scope\":\"acquisition attempts; completed conversion/frame samples; full-frame includes requested verification/comparison; headless has no terminal write\""
+      << ",\"conversion\":" << SerializeTiming(c.timings_enabled ? r.timings.conversion : nullptr)
       << ",\"diff_planning\":" << SerializeTiming(c.timings_enabled ? r.timings.planning : nullptr)
       << ",\"selected_serialization\":" << SerializeTiming(c.timings_enabled ? r.timings.serialization : nullptr)
       << ",\"terminal_write\":" << SerializeTiming(c.timings_enabled && c.terminal_output ? r.timings.terminal_write : nullptr)

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <iostream>
 #include <limits>
+#include <stdexcept>
 #include <vector>
 
 #include "browser/popup_compositor.h"
@@ -183,6 +184,113 @@ void TestPopupComposition() {
           "hidden popup leaves base view unchanged");
 }
 
+void TestDeadlinePacingAndOverruns() {
+  using namespace std::chrono_literals;
+  using asciiomium::runtime::FrameScheduler;
+  using asciiomium::runtime::PacingPolicy;
+  const auto origin = FrameScheduler::TimePoint{};
+  for (const auto policy : {PacingPolicy::CompletionDelay, PacingPolicy::StartDeadline}) {
+    FrameScheduler scheduler(60, policy);
+    auto now = origin;
+    auto last_start = origin;
+    bool started = false;
+    std::uint64_t generation = 0;
+    while (now < origin + 1s) {
+      scheduler.ObserveSource(++generation);
+      if (!scheduler.Ready(now)) { now += 100us; continue; }
+      if (started)
+        Require(now - last_start >= scheduler.frame_interval(), "deadline never exceeds start cap");
+      last_start = now;
+      started = true;
+      scheduler.MarkRenderStarted(now);
+      Require(!scheduler.Ready(now + 10s), "in-flight conversion cannot start twice");
+      now += 7ms;  // Identical virtual source-to-output cost for both policies.
+      scheduler.MarkRendered(now, generation);
+    }
+    const auto count = scheduler.stats().rendered_frames;
+    Require(policy == PacingPolicy::StartDeadline ? count == 60 : count == 43,
+            "matched virtual work explains completion-delay cap ceiling");
+  }
+  FrameScheduler slow(60, PacingPolicy::StartDeadline);
+  slow.ObserveSource(1);
+  slow.MarkRenderStarted(origin);  // Zero is a valid start, not a sentinel.
+  slow.ObserveSource(3);
+  slow.MarkRendered(origin + 40ms, 1);
+  Require(slow.Ready(origin + 40ms), "overrun can present newest source at completion");
+  slow.MarkRenderStarted(origin + 40ms);
+  slow.MarkRendered(origin + 41ms, 3);
+  slow.ObserveSource(4);
+  Require(!slow.Ready(origin + 41ms) && !slow.Ready(origin + 55ms) &&
+              slow.Ready(origin + 40ms + slow.frame_interval()),
+          "overrun creates no catch-up burst when cheap frames return");
+  Require(slow.stats().coalesced_source_generations == 1, "intermediate generation is counted");
+  FrameScheduler legacy_caller(60, PacingPolicy::StartDeadline);
+  legacy_caller.ObserveSource(1);
+  legacy_caller.MarkRendered(origin + 7ms, 1);
+  legacy_caller.ObserveSource(2);
+  Require(!legacy_caller.Ready(origin + legacy_caller.frame_interval()) &&
+              legacy_caller.Ready(origin + 7ms + legacy_caller.frame_interval()),
+          "unpaired legacy calls retain conservative completion delay");
+}
+
+void TestPacingLifecycleAndReconfigure() {
+  using namespace std::chrono_literals;
+  using asciiomium::runtime::FrameScheduler;
+  using asciiomium::runtime::PacingPolicy;
+  const auto origin = FrameScheduler::TimePoint{};
+  FrameScheduler scheduler(30, PacingPolicy::StartDeadline);
+  bool threw = false;
+  try { scheduler.MarkRenderStarted(origin); }
+  catch (const std::logic_error&) { threw = true; }
+  Require(threw, "render start without source/refresh rejected");
+  scheduler.ObserveSource(1);
+  scheduler.RequestRefresh();
+  scheduler.MarkRenderStarted(origin);
+  threw = false;
+  try { scheduler.MarkRenderStarted(origin + 1ms); }
+  catch (const std::logic_error&) { threw = true; }
+  Require(threw, "double start rejected");
+  threw = false;
+  try { scheduler.Reconfigure(120, PacingPolicy::CompletionDelay, origin + 1ms); }
+  catch (const std::logic_error&) { threw = true; }
+  Require(threw && scheduler.max_fps() == 30 &&
+              scheduler.pacing_policy() == PacingPolicy::StartDeadline,
+          "in-flight settings rejected before mutation");
+  scheduler.ObserveSource(5);
+  scheduler.CancelRender();
+  Require(scheduler.Ready(origin + 2ms) && scheduler.stats().rendered_frames == 0 &&
+              scheduler.latest_source_generation() == 5,
+          "cancel preserves pending source/refresh and does not invent a frame");
+  scheduler.MarkRenderStarted(origin + 2ms);
+  scheduler.MarkRendered(origin + 4ms, 5);
+  scheduler.MarkEmitted();
+  scheduler.ObserveSource(6);
+  const auto stats = scheduler.stats();
+  scheduler.Reconfigure(60, PacingPolicy::StartDeadline, origin + 6ms);
+  Require(!scheduler.Ready(origin + 10ms) &&
+              scheduler.Ready(origin + 2ms + scheduler.frame_interval()),
+          "new deadline cap uses actual preceding start");
+  Require(scheduler.stats().rendered_frames == stats.rendered_frames &&
+              scheduler.stats().emitted_frames == stats.emitted_frames &&
+              scheduler.stats().coalesced_source_generations == stats.coalesced_source_generations &&
+              scheduler.latest_source_generation() == 6,
+          "reconfigure preserves counters and generation authority");
+  for (int invalid : {0, -1, 241}) {
+    threw = false;
+    try { scheduler.Reconfigure(invalid, PacingPolicy::CompletionDelay, origin); }
+    catch (const std::invalid_argument&) { threw = true; }
+    Require(threw && scheduler.max_fps() == 60 &&
+                scheduler.pacing_policy() == PacingPolicy::StartDeadline,
+            "invalid cap cannot partially mutate settings");
+  }
+  scheduler.Reconfigure(20, PacingPolicy::CompletionDelay, origin + 6ms);
+  Require(!scheduler.Ready(origin + 53ms) && scheduler.Ready(origin + 54ms),
+          "restored completion policy delays from actual completion");
+  scheduler.MarkRenderStarted(origin + 54ms);
+  scheduler.MarkRendered(origin + 56ms, 6);
+  Require(!scheduler.Ready(origin + 1s), "static source idles after policy changes");
+}
+
 void TestTimingSeries() {
   asciiomium::runtime::TimingSeries timing;
   for (int value = 1; value <= 100; ++value) {
@@ -213,6 +321,8 @@ int main() {
   TestRenderedWithoutPayload();
   TestPopupComposition();
   TestTimingSeries();
+  TestDeadlinePacingAndOverruns();
+  TestPacingLifecycleAndReconfigure();
 
   if (failures != 0) {
     std::cerr << failures << " live-runtime assertion(s) failed\n";

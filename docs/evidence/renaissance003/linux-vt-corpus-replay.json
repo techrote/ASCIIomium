@@ -1,0 +1,18 @@
+{
+  "schema": "asciiomium-independent-vt-v1",
+  "selftest": {
+    "negative_controls": true,
+    "delayed_wrap_control": true,
+    "default_colour_sentinel": true
+  },
+  "corpus": {
+    "frames": 1000,
+    "full_reference_equalities": 2000,
+    "full_bytes": 19172303,
+    "selected_bytes": 3088544,
+    "reference_delta_bytes": 3341098
+  },
+  "digests": {
+    "/tmp/ascii-throughput-003/evidence/vt-corpus.jsonl": "893857318702a4039fe8f65302ac47b7dcf4d60ad467427fcf3ac7211159afc6"
+  }
+}

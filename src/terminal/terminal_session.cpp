@@ -247,6 +247,9 @@ void TerminalSession::WriteLocked(std::string_view bytes) {
   if (closing_.load(std::memory_order_acquire)) {
     throw std::logic_error("terminal output is closed for restoration");
   }
+  if (output_failed_) {
+    throw std::logic_error("terminal output is invalid after a failed write");
+  }
   // Keep the entire payload under the state gate, including short writes.
   // An accepted write drains before cleanup; subsequent writes are rejected.
   while (!bytes.empty()) {
@@ -255,9 +258,13 @@ void TerminalSession::WriteLocked(std::string_view bytes) {
     DWORD written = 0;
     if (!console_api_.write(console_api_.context, output_handle_, bytes.data(),
                             chunk_size, &written)) {
+      output_failed_ = true;
+      stop_requested_.store(true, std::memory_order_relaxed);
       ThrowLastError(console_api_, "WriteFile(terminal)");
     }
     if (written == 0 || written > chunk_size) {
+      output_failed_ = true;
+      stop_requested_.store(true, std::memory_order_relaxed);
       throw std::runtime_error("WriteFile(terminal) made invalid progress");
     }
     bytes.remove_prefix(written);

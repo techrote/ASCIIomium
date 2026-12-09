@@ -10,6 +10,40 @@ permissions:
   contents: read
 
 jobs:
+  renderer-oracle:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Configure independent native renderer gate
+        shell: pwsh
+        run: cmake -S tools/native-renderer -B build/renderer-oracle -G "Visual Studio 17 2022" -A x64
+      - name: Build and test Debug renderer
+        shell: pwsh
+        run: |
+          cmake --build build/renderer-oracle --config Debug --parallel
+          if ($LASTEXITCODE -ne 0) { throw 'Debug renderer build failed' }
+          ctest --test-dir build/renderer-oracle -C Debug --output-on-failure --output-log "$PWD/build/renderer-oracle/debug.log"
+          if ($LASTEXITCODE -ne 0) { throw 'Debug renderer oracle failed' }
+      - name: Build and test Release renderer
+        shell: pwsh
+        run: |
+          cmake --build build/renderer-oracle --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { throw 'Release renderer build failed' }
+          ctest --test-dir build/renderer-oracle -C Release --output-on-failure --output-log "$PWD/build/renderer-oracle/release.log"
+          if ($LASTEXITCODE -ne 0) { throw 'Release renderer oracle failed' }
+      - name: Preserve exact oracle failure inputs and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: asciiomium-renderer-oracle
+          path: |
+            build/renderer-oracle/*.log
+            build/renderer-oracle/Testing/Temporary/**
+          if-no-files-found: warn
+
   build-and-test:
     runs-on: windows-2022
     timeout-minutes: 45
@@ -40,7 +74,7 @@ jobs:
 
       - name: Build Debug
         shell: pwsh
-        run: cmake --build build --config Debug --target asciiomium asciiomium_live asciiomium_tests terminal_logic_tests terminal_console_smoke terminal_lifecycle_tests terminal_input_tests terminal_input_console full_frame_emitter_tests vt_console_smoke render_golden_tests color_quantizer_tests benchmark_result_tests input_parser_tests browser_commands_tests profile_session_tests private_process_tests asciiomium_runtime_probe cef_key_translator_tests cef_pointer_translator_tests fixture_observation_tests source_frame_tests callback_boundary_tests osr_callback_tests live_runtime_tests viewport_transform_tests asciiomium_frame_dump asciiomium_color_ramp asciiomium_vt_preview asciiomium_benchmark asciiomium_cef_capture differential_frame_emitter_tests asciiomium_differential_benchmark runtime_telemetry_tests asciiomium_telemetry_overhead --parallel
+        run: cmake --build build --config Debug --parallel
 
       - name: Test Debug
         shell: pwsh
@@ -143,7 +177,7 @@ jobs:
 
       - name: Build Release
         shell: pwsh
-        run: cmake --build build --config Release --target asciiomium asciiomium_live asciiomium_tests terminal_logic_tests terminal_console_smoke terminal_lifecycle_tests terminal_input_tests terminal_input_console full_frame_emitter_tests vt_console_smoke render_golden_tests color_quantizer_tests benchmark_result_tests input_parser_tests browser_commands_tests profile_session_tests private_process_tests asciiomium_runtime_probe cef_key_translator_tests cef_pointer_translator_tests fixture_observation_tests source_frame_tests callback_boundary_tests osr_callback_tests live_runtime_tests viewport_transform_tests asciiomium_frame_dump asciiomium_color_ramp asciiomium_vt_preview asciiomium_benchmark asciiomium_cef_capture differential_frame_emitter_tests asciiomium_differential_benchmark runtime_telemetry_tests asciiomium_telemetry_overhead --parallel
+        run: cmake --build build --config Release --parallel
 
       - name: Test Release
         shell: pwsh
@@ -309,6 +343,7 @@ jobs:
             --report .\build\live-input-release.json
 
       - name: Validate Release keyboard-to-CEF acceptance
+        id: live_input_gate
         shell: pwsh
         run: |
           $data = Get-Content -Raw .\build\live-input-release.json | ConvertFrom-Json
@@ -329,6 +364,29 @@ jobs:
           if (-not $data.runtime.terminal_restored) { throw 'input live teardown did not complete' }
           if (-not $data.runtime.closed_cleanly) { throw 'CEF did not close cleanly after input run' }
 
+      - name: Qualify independent VT replay and paired throughput
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force build/renaissance-vt | Out-Null
+          .\build\bin\RELEASE\asciiomium_vt_corpus.exe --frames 1000 --output build/renaissance-vt/corpus.jsonl
+          if ($LASTEXITCODE -ne 0) { throw 'native VT corpus failed' }
+          python tools/verify_vt_replay.py --corpus build/renaissance-vt/corpus.jsonl --report build/renaissance-vt/replay.json
+          if ($LASTEXITCODE -ne 0) { throw 'independent VT replay failed' }
+          .\build\bin\RELEASE\asciiomium_vt_throughput_benchmark.exe --samples 120 --json build/renaissance-vt/throughput.json
+          if ($LASTEXITCODE -ne 0) { throw 'paired native VT benchmark failed' }
+          python tools/verify_vt_throughput.py --input build/renaissance-vt/throughput.json --output build/renaissance-vt/receipt.json --require-windows-metrics
+          if ($LASTEXITCODE -ne 0) { throw 'independent VT benchmark receipt failed' }
+          Get-Content -Raw build/renaissance-vt/replay.json
+          Get-Content -Raw build/renaissance-vt/receipt.json
+
+      - name: Upload independent VT qualification
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: asciiomium-renaissance-vt
+          path: build/renaissance-vt/
+          if-no-files-found: warn
+
       - name: Qualify real CEF browser runtime
         shell: pwsh
         run: python tests/verify_browser_runtime.py --exe build/bin/RELEASE/asciiomium_runtime_probe.exe --output build/browser-runtime-evidence.json --lifecycle-cycles 10
@@ -341,7 +399,7 @@ jobs:
           path: |
             build/ctest-*.log
             build/ctest-*.xml
-            build/Testing/Temporary/*
+            build/Testing/Temporary/**
           if-no-files-found: warn
 
       - name: Upload browser runtime evidence
@@ -354,11 +412,16 @@ jobs:
             build/runtime-probes/*
           if-no-files-found: warn
 
+      # Preserve downstream evidence on a failed browser-runtime probe after
+      # all native and inherited live-input prerequisites passed. Neither
+      # step uses continue-on-error; package admission still requires success.
       - name: Qualify differential output against paired CEF frames
+        if: ${{ !cancelled() && steps.live_input_gate.outcome == 'success' }}
         shell: pwsh
         run: .\tools\verify_differential_emission.ps1 -BinaryDirectory build/bin/RELEASE -OutputDirectory build/differential-evidence
 
       - name: Qualify structured runtime telemetry and benchmarks
+        if: ${{ !cancelled() && steps.live_input_gate.outcome == 'success' }}
         shell: pwsh
         run: .\tools\verify_runtime_telemetry.ps1 -BinaryDirectory build/bin/RELEASE -OutputDirectory build/telemetry-evidence
 
@@ -388,6 +451,24 @@ jobs:
             build/color-modes-release.svg
           if-no-files-found: error
 
+      - name: Qualify actual CEF pixels, calibrated masks and every emitted frame
+        if: ${{ !cancelled() && steps.live_input_gate.outcome == 'success' }}
+        shell: pwsh
+        env:
+          EXPECTED_SOURCE_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          $tree = (git rev-parse 'HEAD^{tree}').Trim()
+          python tools/verify_renaissance.py --binary build/bin/RELEASE --output build/renaissance-evidence --expected-revision $env:EXPECTED_SOURCE_REVISION --expected-tree $tree
+          if ($LASTEXITCODE -ne 0) { throw 'Renaissance CEF pixel/VT qualification failed' }
+
+      - name: Upload Renaissance visual and frame qualification
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: asciiomium-renaissance-visual
+          path: build/renaissance-evidence/
+          if-no-files-found: warn
+
       - name: Record private cleanup residue on failure
         if: failure()
         shell: pwsh
@@ -403,6 +484,60 @@ jobs:
           }
           $entries | ConvertTo-Json -Depth 4 | Set-Content build/private-cleanup-residue.json
           $entries | Format-Table -AutoSize
+
+      - name: Build the preserved PR 46 reference for matched native comparison
+        if: ${{ !cancelled() && steps.live_input_gate.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          git fetch --no-tags origin 935d90461b8c9a2f2edc04391d54a0656690f593
+          if ($LASTEXITCODE -ne 0) { throw 'qualified reference fetch failed' }
+          git worktree add --detach build/qualified-reference 935d90461b8c9a2f2edc04391d54a0656690f593
+          if ($LASTEXITCODE -ne 0) { throw 'qualified reference checkout failed' }
+          $referenceTree = git -C build/qualified-reference rev-parse 'HEAD^{tree}'
+          if ($referenceTree.Trim() -ne '82d9cbfd80d4bb4e20f87d35f43bf13437abcd02') { throw 'qualified reference tree mismatch' }
+          $cefRoot = (Get-Item 'third_party/cef/cef_binary_151.3.17+gf059e67+chromium-151.0.7922.138_windows64').FullName
+          cmake -S build/qualified-reference -B build/reference-native -G "Visual Studio 17 2022" -A x64 "-DASCIIOMIUM_CEF_ROOT=$cefRoot"
+          if ($LASTEXITCODE -ne 0) { throw 'qualified reference configure failed' }
+          cmake --build build/reference-native --config Release --parallel --target asciiomium_live asciiomium_frame_dump
+          if ($LASTEXITCODE -ne 0) { throw 'qualified reference native build failed' }
+
+      - name: Measure matched reference and candidate live pipelines
+        if: ${{ !cancelled() && steps.live_input_gate.outcome == 'success' }}
+        shell: pwsh
+        env:
+          EXPECTED_SOURCE_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          $tree = (git rev-parse 'HEAD^{tree}').Trim()
+          python tools/verify_live_throughput.py --candidate build/bin/RELEASE --reference build/reference-native/bin/RELEASE --output build/renaissance-throughput --expected-revision $env:EXPECTED_SOURCE_REVISION --expected-tree $tree
+          if ($LASTEXITCODE -ne 0) { throw 'matched live throughput qualification failed' }
+          Get-FileHash -Algorithm SHA256 build/renaissance-throughput/summary.json
+
+      - name: Upload matched live throughput evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: asciiomium-renaissance-throughput
+          path: build/renaissance-throughput/
+          if-no-files-found: warn
+
+      - name: Measure additional ten-second motion control
+        if: ${{ !cancelled() && steps.live_input_gate.outcome == 'success' }}
+        shell: pwsh
+        env:
+          EXPECTED_SOURCE_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          $tree = (git rev-parse 'HEAD^{tree}').Trim()
+          python tools/verify_live_throughput.py --candidate build/bin/RELEASE --reference build/reference-native/bin/RELEASE --output build/renaissance-long-throughput --expected-revision $env:EXPECTED_SOURCE_REVISION --expected-tree $tree --duration-ms 10000 --workload motion-120x40
+          if ($LASTEXITCODE -ne 0) { throw 'additional ten-second motion control failed' }
+          Get-FileHash -Algorithm SHA256 build/renaissance-long-throughput/summary.json
+
+      - name: Upload additional ten-second motion control
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: asciiomium-renaissance-long-throughput
+          path: build/renaissance-long-throughput/
+          if-no-files-found: warn
 
       - name: Build source-bound portable qualification package
         shell: pwsh

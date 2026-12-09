@@ -37,9 +37,14 @@ struct TelemetryConfig {
   std::string fixture_bundle_version = "web-fixtures-v1";
   std::string glyph_encoder = "halfblock-u2580";
   std::string colors;
+  std::string quantizer = "baseline";
+  int dither_strength = 0;
   std::string sampling;
   std::string fit;
   std::string emitter;
+  std::string pacing = "completion-delay";
+  int adaptive_quality = 1;
+  std::uint64_t settings_changes = 0;
   double cell_aspect = 0.5;
   int source_width = 0;
   int source_height = 0;
@@ -83,6 +88,11 @@ struct TelemetryCounters {
 // produce the final report. Null means unavailable; an empty history has zero
 // samples and null timing values, not a measured zero-duration operation.
 struct TelemetryTimings {
+  const TimingSeries* acquisition = nullptr;
+  const TimingSeries* composition = nullptr;
+  const TimingSeries* renderer = nullptr;
+  const TimingSeries* frame = nullptr;
+  const TimingSeries* frame_interval = nullptr;
   const TimingSeries* conversion = nullptr;
   const TimingSeries* planning = nullptr;
   const TimingSeries* serialization = nullptr;

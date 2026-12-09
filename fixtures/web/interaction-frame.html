@@ -1,0 +1,37 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Focused-frame editing fixture</title>
+<style>
+html,body{margin:0;background:#dfeced;color:#15323d;font:14px Consolas,monospace}
+input{position:absolute;left:16px;top:16px;width:540px;height:48px;box-sizing:border-box;font:24px Consolas,monospace}
+p{position:absolute;left:16px;top:68px;right:16px;line-height:20px}
+</style>
+<input id="editor" value="seed" aria-label="Native focused-frame editor" autocomplete="off">
+<p>Use the browser command row: select-all, type a character, undo, redo.<br>Commands must reach this focused child frame.</p>
+<script>
+'use strict';
+const editor=document.getElementById('editor');
+const state={kind:'I003-frame',fr:1,ff:0,fs:0,fv:1,fi:0,ft:0,fu:0,fd:0};
+let previous='';
+const publish=()=>{
+  state.ff=Number(document.activeElement===editor);
+  state.fs=Math.max(state.fs,Number(state.ff&&editor.value==='seed'&&editor.selectionStart===0&&editor.selectionEnd===4));
+  state.fv=editor.value==='seed'?1:editor.value==='Z'?2:0;
+  const next=JSON.stringify(state);
+  if(next!==previous){previous=next;parent.postMessage(state,location.origin==='null'?'*':location.origin);}
+};
+editor.addEventListener('input',e=>{
+  state.fi=Math.min(60000,state.fi+1);
+  if(e.isTrusted)state.ft=Math.min(60000,state.ft+1);
+  if(e.inputType==='historyUndo')state.fu=Math.min(60000,state.fu+1);
+  if(e.inputType==='historyRedo')state.fd=Math.min(60000,state.fd+1);
+  publish();
+});
+for(const event of ['focus','blur','select','keyup'])editor.addEventListener(event,publish);
+document.addEventListener('selectionchange',publish);
+window.addEventListener('message',e=>{
+  if(e.source===parent&&e.origin===location.origin&&e.data&&e.data.kind==='I003-request'){previous='';publish();}
+});
+const frame=()=>{publish();requestAnimationFrame(frame);};
+requestAnimationFrame(frame);
+</script>

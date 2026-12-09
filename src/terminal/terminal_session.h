@@ -139,6 +139,10 @@ class TerminalSession {
   bool handler_installed_ = false;
   bool visual_state_acquired_ = false;
   bool mouse_tracking_acquired_ = false;
+  // Protected by io_lock_: after partial/invalid output no later normal payload
+  // may be accepted against a potentially corrupt terminal reference. Restore
+  // remains available and uses the independent best-effort cleanup writer.
+  bool output_failed_ = false;
   GeometryTracker geometry_tracker_;
   std::atomic_bool stop_requested_{false};
   std::atomic_bool closing_{false};

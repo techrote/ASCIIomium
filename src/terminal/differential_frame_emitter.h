@@ -8,6 +8,8 @@
 
 namespace asciiomium::terminal {
 
+enum class DifferentialEncoding { Reference, Compact };
+
 struct CellRun {
   int row = 0;
   int first_column = 0;
@@ -17,6 +19,7 @@ struct CellRun {
 // A plan refers to the immutable current frame supplied to PlanDifferentialFrame.
 // Runs are ordered, non-overlapping and never cross a row. Memory is O(cells).
 struct DifferentialPlan {
+  DifferentialEncoding encoding = DifferentialEncoding::Reference;
   int columns = 0;
   int rows = 0;
   std::vector<CellRun> runs;
@@ -42,11 +45,15 @@ struct DifferentialEmission {
 [[nodiscard]] DifferentialPlan PlanDifferentialFrame(
     const render::TerminalFrame* previous,
     const render::TerminalFrame& current,
-    bool force_full = false);
+    bool force_full = false,
+    DifferentialEncoding encoding = DifferentialEncoding::Reference);
 
 // All printable glyphs must occupy exactly one terminal cell, as the baseline
 // half-block renderer does. Wide/combining glyph layout is outside this contract.
 // The plan and frame must remain paired; serialize before mutating/replacing it.
+// Compact accepts printable ASCII/Latin-1 (except soft hyphen), block elements
+// and Braille only. This is a supported-family contract, not Unicode wcwidth.
+// Physical installed-font/single-column appearance still needs qualification.
 [[nodiscard]] DifferentialEmission SerializeDifferentialFrame(
     const render::TerminalFrame& current,
     const DifferentialPlan& plan);

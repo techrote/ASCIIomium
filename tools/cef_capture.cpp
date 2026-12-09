@@ -3,6 +3,7 @@
 #endif
 #include <windows.h>
 #include "app/resource_paths.h"
+#include "app/build_info.h"
 
 #include <charconv>
 #include <chrono>
@@ -61,7 +62,7 @@ bool ParsePositiveInt(std::string_view text, int* value) {
 void PrintUsage() {
   std::cout
       << "Usage: asciiomium_cef_capture [options]\n"
-      << "  --fixture NAME          index|flat-ui|colour-ramps|raster-imagery|motion-scroll|input-focus\n"
+      << "  --fixture NAME          index|flat-ui|colour-ramps|raster-imagery|motion-scroll|input-focus|creative-lab\n"
       << "  --url URL               load an explicit URL instead of a bundled fixture\n"
       << "  --width N --height N    initial OSR view size (default 640x360)\n"
       << "  --resize-width N --resize-height N\n"
@@ -149,6 +150,7 @@ std::string FixtureFileName(std::string_view fixture) {
   if (fixture == "raster-imagery") return "raster-imagery.html";
   if (fixture == "motion-scroll") return "motion-scroll.html";
   if (fixture == "input-focus") return "input-focus.html";
+  if (fixture == "creative-lab") return "creative-lab.html";
   return {};
 }
 
@@ -275,6 +277,10 @@ struct CaptureEvidence {
   asciiomium::browser::CallbackStatus callback_status;
   bool load_complete = false;
   bool post_load_paint_observed = false;
+  bool post_load_request_accepted = false;
+  bool repaint_rejected_before_create = false;
+  bool repaint_rejected_after_close_request = false;
+  const char* post_load_requested_action = "none";
   bool closed_cleanly = false;
   bool resize_requested = false;
   bool resize_observed = false;
@@ -299,8 +305,15 @@ void WriteReport(const std::filesystem::path& path,
     throw std::runtime_error("unable to open capture report output");
   }
 
+  const auto build = asciiomium::GetBuildInfo();
   output << "{\n"
          << "  \"schema\":\"asciiomium-cef-capture-v1\",\n"
+         << "  \"source_revision\":\"" << JsonEscape(build.source_revision) << "\",\n"
+         << "  \"source_tree\":\"" << JsonEscape(build.source_tree) << "\",\n"
+         << "  \"source_identity_available\":" << (build.source_identity_available ? "true" : "false") << ",\n"
+         << "  \"source_dirty\":" << (build.source_dirty ? "true" : "false") << ",\n"
+         << "  \"build_configuration\":\"" << JsonEscape(build.build_type) << "\",\n"
+         << "  \"cef_runtime_matches_headers\":" << (build.cef_runtime_matches_headers ? "true" : "false") << ",\n"
          << "  \"cef_compile\":\"" << JsonEscape(CEF_VERSION) << "\",\n"
          << "  \"cef_runtime\":\"" << CefRuntimeVersion() << "\",\n"
          << "  \"chromium_runtime\":\"" << ChromiumRuntimeVersion() << "\",\n"
@@ -317,8 +330,14 @@ void WriteReport(const std::filesystem::path& path,
          << ",\"error_text\":\"" << JsonEscape(evidence.load_error_text)
          << "\",\"failed_url\":\"" << JsonEscape(evidence.failed_url)
          << "\"},\n"
+         << "  \"repaint_admission\":{\"rejected_before_create\":"
+         << (evidence.repaint_rejected_before_create ? "true" : "false")
+         << ",\"rejected_after_close_request\":"
+         << (evidence.repaint_rejected_after_close_request ? "true" : "false") << "},\n"
          << "  \"post_load_refresh\":{\"baseline_generation\":"
          << evidence.post_load_baseline_generation
+         << ",\"requested_action\":\"" << evidence.post_load_requested_action << "\""
+         << ",\"request_accepted\":" << (evidence.post_load_request_accepted ? "true" : "false")
          << ",\"observed\":"
          << (evidence.post_load_paint_observed ? "true" : "false") << "},\n"
          << "  \"view\":{\"width\":" << evidence.view.width
@@ -403,6 +422,10 @@ int BrowserProcessMain(const Options& options, const CefMainArgs& main_args,
       new asciiomium::browser::OsrClient(frame_store, options.width,
                                          options.height));
 
+  asciiomium::browser::BrowserCommand repaint;
+  repaint.action = asciiomium::browser::BrowserAction::Repaint;
+  evidence.repaint_rejected_before_create = !client->Navigate(repaint);
+
   CefWindowInfo window_info;
   window_info.SetAsWindowless(nullptr);
 
@@ -426,11 +449,13 @@ int BrowserProcessMain(const Options& options, const CefMainArgs& main_args,
 
   // A paint can arrive for the empty browser background before navigation has
   // completed. Do not let a later OnLoadEnd retroactively bless that stale
-  // image as capture evidence. First wait for main-frame load completion, then
-  // record the newest generation and explicitly request a fresh paint (or the
-  // requested resize) that must arrive after that baseline generation.
+  // image as capture evidence. First wait for main-frame load completion and an
+  // initial view paint, then request a fresh paint (or the requested resize).
+  // Requiring the first paint before invalidation also makes the two-paint
+  // frozen-fixture contract independent of a later animation or idle repaint.
   const bool loaded = PumpUntil(client, deadline, [&]() {
-    return client->load_complete();
+    return client->load_complete() &&
+           frame_store->SnapshotState().view_generation > 0;
   });
 
   evidence.load_complete = client->load_complete();
@@ -448,13 +473,19 @@ int BrowserProcessMain(const Options& options, const CefMainArgs& main_args,
       evidence.resize_requested ? options.resize_height : options.height;
 
   if (loaded) {
-    // WasResized requests a fresh OSR paint even when dimensions are unchanged.
-    // That gives the diagnostic a deterministic post-load paint barrier instead
-    // of depending on timing between OnLoadEnd and Chromium's compositor.
-    client->Resize(target_width, target_height);
+    // Resize intentionally ignores unchanged geometry. Frozen documents need
+    // an explicit CEF invalidation, not an incidental later animation paint,
+    // to establish the independent post-load source-frame barrier.
+    if (target_width != options.width || target_height != options.height) {
+      evidence.post_load_requested_action = "resize";
+      evidence.post_load_request_accepted = client->Resize(target_width, target_height);
+    } else {
+      evidence.post_load_requested_action = "repaint";
+      evidence.post_load_request_accepted = client->Navigate(repaint);
+    }
   }
 
-  const bool captured = loaded && PumpUntil(
+  const bool captured = loaded && evidence.post_load_request_accepted && PumpUntil(
       client, deadline,
       [&]() {
         const auto frame = frame_store->SnapshotView();
@@ -502,6 +533,12 @@ int BrowserProcessMain(const Options& options, const CefMainArgs& main_args,
   }
 
   client->CloseBrowser();
+  evidence.repaint_rejected_after_close_request = !client->Navigate(repaint);
+  if (!evidence.repaint_rejected_before_create ||
+      !evidence.repaint_rejected_after_close_request) {
+    std::cerr << "CEF repaint was admitted outside the live browser lifetime\n";
+    if (result == 0) result = 10;
+  }
   const auto close_deadline = std::chrono::steady_clock::now() +
                               std::chrono::seconds(5);
   while (!client->closed() && std::chrono::steady_clock::now() < close_deadline) {

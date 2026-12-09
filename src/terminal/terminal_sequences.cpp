@@ -1,9 +1,26 @@
 #include "terminal/terminal_sequences.h"
 
 #include <algorithm>
-#include <sstream>
+#include <charconv>
 
 namespace asciiomium::terminal {
+namespace {
+void AppendNumber(std::string& output, unsigned value) {
+  char digits[10];
+  const auto result = std::to_chars(digits, digits + sizeof(digits), value);
+  output.append(digits, result.ptr);
+}
+void AppendRgb(std::string& output, unsigned char red, unsigned char green,
+               unsigned char blue, bool foreground) {
+  output += foreground ? "\x1b[38;2;" : "\x1b[48;2;";
+  AppendNumber(output, red);
+  output.push_back(';');
+  AppendNumber(output, green);
+  output.push_back(';');
+  AppendNumber(output, blue);
+  output.push_back('m');
+}
+}  // namespace
 
 std::string BuildAcquireSequence(bool use_alternate_screen, bool hide_cursor) {
   std::string sequence;
@@ -56,41 +73,63 @@ std::string BuildMouseTrackingDisableSequence(MouseTrackingMode mode) {
 }
 
 std::string BuildCursorPosition(int row, int column) {
-  row = std::max(row, 1);
-  column = std::max(column, 1);
-  std::ostringstream stream;
-  stream << "\x1b[" << row << ';' << column << 'H';
-  return stream.str();
+  std::string output;
+  AppendCursorPosition(output, row, column);
+  return output;
 }
 
 std::string BuildRgbForeground(unsigned char red,
                                unsigned char green,
                                unsigned char blue) {
-  std::ostringstream stream;
-  stream << "\x1b[38;2;" << static_cast<int>(red) << ';'
-         << static_cast<int>(green) << ';' << static_cast<int>(blue) << 'm';
-  return stream.str();
+  std::string output;
+  AppendRgbForeground(output, red, green, blue);
+  return output;
 }
 
 std::string BuildRgbBackground(unsigned char red,
                                unsigned char green,
                                unsigned char blue) {
-  std::ostringstream stream;
-  stream << "\x1b[48;2;" << static_cast<int>(red) << ';'
-         << static_cast<int>(green) << ';' << static_cast<int>(blue) << 'm';
-  return stream.str();
+  std::string output;
+  AppendRgbBackground(output, red, green, blue);
+  return output;
 }
 
 std::string BuildIndexedForeground(unsigned char index) {
-  std::ostringstream stream;
-  stream << "\x1b[38;5;" << static_cast<int>(index) << 'm';
-  return stream.str();
+  std::string output;
+  AppendIndexedForeground(output, index);
+  return output;
 }
 
 std::string BuildIndexedBackground(unsigned char index) {
-  std::ostringstream stream;
-  stream << "\x1b[48;5;" << static_cast<int>(index) << 'm';
-  return stream.str();
+  std::string output;
+  AppendIndexedBackground(output, index);
+  return output;
+}
+
+void AppendCursorPosition(std::string& output, int row, int column) {
+  output += "\x1b[";
+  AppendNumber(output, static_cast<unsigned>(std::max(row, 1)));
+  output.push_back(';');
+  AppendNumber(output, static_cast<unsigned>(std::max(column, 1)));
+  output.push_back('H');
+}
+void AppendRgbForeground(std::string& output, unsigned char red,
+                         unsigned char green, unsigned char blue) {
+  AppendRgb(output, red, green, blue, true);
+}
+void AppendRgbBackground(std::string& output, unsigned char red,
+                         unsigned char green, unsigned char blue) {
+  AppendRgb(output, red, green, blue, false);
+}
+void AppendIndexedForeground(std::string& output, unsigned char index) {
+  output += "\x1b[38;5;";
+  AppendNumber(output, index);
+  output.push_back('m');
+}
+void AppendIndexedBackground(std::string& output, unsigned char index) {
+  output += "\x1b[48;5;";
+  AppendNumber(output, index);
+  output.push_back('m');
 }
 
 }  // namespace asciiomium::terminal
