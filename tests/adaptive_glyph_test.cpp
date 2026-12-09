@@ -17,6 +17,7 @@ using asciiomium::geometry::ViewportTransform;
 unsigned checks = 0;
 std::uint64_t equality_frames = 0;
 std::uint64_t fitter_equalities = 0, lower_bound_rejections = 0;
+std::uint64_t endpoint_rounding_equalities = 0;
 unsigned legacy_jitter_switches = 0, adaptive_jitter_switches = 0;
 std::uint64_t structured_noise_reference_equalities = 0;
 std::string structured_noise_diagnostics;
@@ -213,6 +214,38 @@ void TestSaturatedEndpointFit() {
   Expect(cell.background.rgb.r > 40 && cell.foreground.rgb.r == 255, "boundary optimum adjusts the unsaturated endpoint");
   Expect(ReconstructionError(samples, cell, atlas) * 2 < ReconstructionError(samples, naive, atlas),
          "constrained endpoint fit improves over independently clipped regression");
+}
+
+void TestEndpointRoundingIdentity() {
+  ModeQuantizer colors(ColorMode::TrueColor);
+  const auto check_case = [&](unsigned coverage, unsigned occupied, unsigned changed,
+                              bool require_structure) {
+    GlyphMask blank, almost_uniform; almost_uniform.glyph = U'/';
+    std::array<Rgb8, kAtlasSamples> source{};
+    for (unsigned i = 0; i < kAtlasSamples; ++i) {
+      const auto alpha = static_cast<std::uint8_t>(i < occupied ? coverage : (coverage < 128 ? 0u : 255u));
+      almost_uniform.coverage[i] = alpha;
+      const auto red = static_cast<std::uint8_t>(coverage < 128 ? (i < changed ? 1u : 0u)
+                                                              : (i < changed ? 254u : 255u));
+      source[i] = {red, alpha, alpha};
+    }
+    const AdaptiveGlyphAtlas atlas({blank, almost_uniform});
+    const auto actual = atlas.Fit(source, colors, AdaptiveStyle::Detail, 2);
+    const auto reference = atlas.FitReference(source, colors, AdaptiveStyle::Detail, 2);
+    Expect(actual == reference, "half-code endpoint rounding must preserve original boundary enumeration");
+    ++endpoint_rounding_equalities;
+    if (require_structure)
+      Expect(reference.glyph == U'/', "endpoint-rounding control exercises an emitted structured cell");
+  };
+  // Independent scalar arithmetic exposed fg=255/bg=229.49999999999426
+  // versus the original boundary bg=229.5 here. Do not hard-code that scalar
+  // result across compilers: assert exact cell equality against the original
+  // endpoint enumeration, and ensure flat early-out cannot hide this case.
+  check_case(253, 15, 3, true);
+  for (unsigned coverage : {1u, 2u, 253u, 254u})
+    for (unsigned occupied : {3u, 15u, 30u})
+      for (unsigned changed : {1u, occupied / 2, occupied - 1})
+        check_case(coverage, occupied, changed, false);
 }
 
 void TestConservativeRoundingBound() {
@@ -538,6 +571,7 @@ int main() {
     TestGeometricMaskOracle();
     TestMeasuredFamiliesAndBudgets();
     TestSaturatedEndpointFit();
+    TestEndpointRoundingIdentity();
     TestConservativeRoundingBound();
     TestUnprunedFitterOracle();
     TestIndependentSourceCellMapping();
@@ -547,6 +581,7 @@ int main() {
     std::cout << "{\"suite\":\"adaptive-glyph-v1\",\"passed\":true,\"assertions\":" << checks
               << ",\"full_reference_equalities\":" << equality_frames
               << ",\"unpruned_fitter_equalities\":" << fitter_equalities
+              << ",\"endpoint_rounding_equalities\":" << endpoint_rounding_equalities
               << ",\"lower_bound_rejections_exercised\":" << lower_bound_rejections
               << ",\"flat_jitter_legacy_glyph_switches\":" << legacy_jitter_switches
               << ",\"flat_jitter_adaptive_glyph_switches\":" << adaptive_jitter_switches

@@ -121,9 +121,11 @@ tile-independent reference comparison practical.
 ## Exact candidate pruning and the unpruned oracle
 
 The optional implementation optimization preserves the adaptive-v1 candidate
-order, budgets, endpoint quantization and scoring objective. A feasible interior
-least-squares optimum can return before the four constrained boundary cases.
-For a candidate's quantized endpoints, sufficient statistics also compute the
+order, budgets, endpoint quantization and scoring objective. Both paths keep
+the original interior and four-boundary endpoint enumeration in the original
+order: floating-point ties near half-code rounding boundaries make an
+apparently equivalent early return unsafe for exact cell identity.
+For a candidate's quantized endpoints, sufficient statistics compute the
 continuous weighted RGB residual E before the coverage blend rounds to bytes.
 
 There are 32 samples with channel weights 2, 4 and 1. Rounding changes each

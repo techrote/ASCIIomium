@@ -45,8 +45,8 @@ class AdaptiveGlyphAtlas {
   [[nodiscard]] TerminalCell Fit(const std::array<Rgb8, kAtlasSamples>& samples,
       const ColorQuantizer& quantizer, AdaptiveStyle style, unsigned quality = 1,
       AdaptiveFitStats* stats = nullptr) const noexcept;
-  // Full per-pixel scoring oracle with no lower-bound pruning or interior-only
-  // endpoint shortcut. The candidate/quality semantics remain identical.
+  // Full per-pixel scoring oracle with no lower-bound pruning or score-prefix
+  // exits. Candidate order, quality and original endpoint enumeration match.
   [[nodiscard]] TerminalCell FitReference(const std::array<Rgb8, kAtlasSamples>& samples,
       const ColorQuantizer& quantizer, AdaptiveStyle style, unsigned quality = 1,
       AdaptiveFitStats* stats = nullptr) const noexcept;

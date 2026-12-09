@@ -54,7 +54,7 @@ unsigned StructurePenalty(AdaptiveStyle style, AdaptiveGlyphFamily family, unsig
 // unconstrained endpoints is not optimal when either endpoint saturates. The
 // optimum is interior or on one of these four one-dimensional box edges.
 std::pair<std::uint8_t,std::uint8_t> FitChannel(double alpha_sum, double alpha_square,
-    double value_sum, double alpha_value_sum, bool optimized) noexcept {
+    double value_sum, double alpha_value_sum) noexcept {
   const double a=alpha_square, b=alpha_sum-alpha_square;
   const double c=kAtlasSamples-2.0*alpha_sum+alpha_square;
   const double u=alpha_value_sum,v=value_sum-alpha_value_sum,det=a*c-b*b;
@@ -65,14 +65,10 @@ std::pair<std::uint8_t,std::uint8_t> FitChannel(double alpha_sum, double alpha_s
     const double cost=a*fg*fg+2.0*b*fg*bg+c*bg*bg-2.0*(u*fg+v*bg);
     if(cost<best) {best=cost;best_fg=fg;best_bg=bg;}
   };
-  if(det>1e-10) {
-    const double fg=(u*c-v*b)/det,bg=(v*a-u*b)/det;
-    // An interior optimum of this positive-definite quadratic is globally
-    // optimal on the box too. Keep the edge enumeration in the oracle.
-    if(optimized && fg>=0 && fg<=255 && bg>=0 && bg<=255)
-      return {Channel(fg),Channel(bg)};
-    consider(fg,bg);
-  }
+  // Preserve the original candidate order and arithmetic in both paths.
+  // Near half-code rounding boundaries an apparently equivalent interior
+  // shortcut can change the final endpoint byte through floating-point ties.
+  if(det>1e-10) consider((u*c-v*b)/det,(v*a-u*b)/det);
   if(c>1e-10) {
     consider(0,std::clamp(v/c,0.0,255.0));
     consider(255,std::clamp((v-b*255.0)/c,0.0,255.0));
@@ -309,9 +305,9 @@ TerminalCell AdaptiveGlyphAtlas::FitImpl(const std::array<Rgb8,kAtlasSamples>& s
     const auto index=candidates[candidate];const auto& mask=masks_[index];const auto& st=stats_[index];
     std::array<double,3> dot{};
     for(std::size_t i=0;i<samples.size();++i) {dot[0]+=st.alpha[i]*samples[i].r;dot[1]+=st.alpha[i]*samples[i].g;dot[2]+=st.alpha[i]*samples[i].b;}
-    const auto red=FitChannel(st.sum,st.square,sum[0],dot[0],optimized);
-    const auto green=FitChannel(st.sum,st.square,sum[1],dot[1],optimized);
-    const auto blue=FitChannel(st.sum,st.square,sum[2],dot[2],optimized);
+    const auto red=FitChannel(st.sum,st.square,sum[0],dot[0]);
+    const auto green=FitChannel(st.sum,st.square,sum[1],dot[1]);
+    const auto blue=FitChannel(st.sum,st.square,sum[2],dot[2]);
     const auto fg=quantizer.Quantize({red.first,green.first,blue.first});
     const auto bg=quantizer.Quantize({red.second,green.second,blue.second});
     ++fit_stats.scored_masks;if(fg==bg)continue;
