@@ -29,6 +29,7 @@ struct AdaptiveCandidateBudget {
 struct AdaptiveFitStats {
   unsigned candidate_masks = 0, scored_masks = 0;
   unsigned block_candidates = 0, braille_candidates = 0, printable_candidates = 0;
+  unsigned lower_bound_rejections = 0;
   bool flat_early_out = false;
 };
 
@@ -44,6 +45,11 @@ class AdaptiveGlyphAtlas {
   [[nodiscard]] TerminalCell Fit(const std::array<Rgb8, kAtlasSamples>& samples,
       const ColorQuantizer& quantizer, AdaptiveStyle style, unsigned quality = 1,
       AdaptiveFitStats* stats = nullptr) const noexcept;
+  // Full per-pixel scoring oracle with no lower-bound pruning or interior-only
+  // endpoint shortcut. The candidate/quality semantics remain identical.
+  [[nodiscard]] TerminalCell FitReference(const std::array<Rgb8, kAtlasSamples>& samples,
+      const ColorQuantizer& quantizer, AdaptiveStyle style, unsigned quality = 1,
+      AdaptiveFitStats* stats = nullptr) const noexcept;
  private:
   struct MaskStats {
     std::array<double, kAtlasSamples> alpha{};
@@ -52,6 +58,9 @@ class AdaptiveGlyphAtlas {
     unsigned transitions = 0;
   };
   [[nodiscard]] std::size_t Index(char32_t glyph) const noexcept;
+  [[nodiscard]] TerminalCell FitImpl(const std::array<Rgb8, kAtlasSamples>& samples,
+      const ColorQuantizer& quantizer, AdaptiveStyle style, unsigned quality,
+      AdaptiveFitStats* stats, bool optimized) const noexcept;
   std::vector<GlyphMask> masks_;
   std::vector<MaskStats> stats_;
   std::array<std::int16_t, 383> indices_{}; // 95 ASCII + 32 block + 256 Braille

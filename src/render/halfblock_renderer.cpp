@@ -430,7 +430,9 @@ TerminalCell AdaptiveCell(ImageView source,
           Sample(source, content, col * kAtlasColumns + x, row * kAtlasRows + y, config);
   }
   const auto& atlas = config.adaptive_atlas ? *config.adaptive_atlas : AdaptiveFallbackAtlas();
-  return atlas.Fit(samples, quantizer, AdaptiveStyleForMode(mode), config.adaptive_quality);
+  return config.adaptive_reference
+      ? atlas.FitReference(samples, quantizer, AdaptiveStyleForMode(mode), config.adaptive_quality)
+      : atlas.Fit(samples, quantizer, AdaptiveStyleForMode(mode), config.adaptive_quality);
 }
 TerminalCell SpatialCell(ImageView source, const asciiomium::geometry::RectD& content,
                          int col, int content_row, int subrows,
@@ -587,6 +589,7 @@ TerminalFrame IncrementalGlyphRenderer::Render(
       perceptual_ == (perceptual != nullptr) && dither_strength_ == config.dither_strength &&
       (mode != GlyphMode::Atlas || atlas_masks_ == config.atlas->masks()) &&
       (!adaptive || (adaptive_quality_ == config.adaptive_quality &&
+          adaptive_reference_ == config.adaptive_reference &&
           (config.adaptive_atlas ? adaptive_masks_ == config.adaptive_atlas->masks() : adaptive_masks_.empty()))) &&
       previous_source_.size() == bytes && previous_frame_.size() == count;
   IncrementalRenderStats next{};
@@ -683,6 +686,7 @@ TerminalFrame IncrementalGlyphRenderer::Render(
   perceptual_ = perceptual != nullptr;
   dither_strength_ = config.dither_strength;
   adaptive_quality_ = config.adaptive_quality;
+  adaptive_reference_ = config.adaptive_reference;
   atlas_masks_ = std::move(committed_masks);
   adaptive_masks_ = std::move(committed_adaptive_masks);
   stats_ = next;

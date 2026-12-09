@@ -16,6 +16,7 @@ using namespace asciiomium::render;
 using asciiomium::geometry::ViewportTransform;
 unsigned checks = 0;
 std::uint64_t equality_frames = 0;
+std::uint64_t fitter_equalities = 0, lower_bound_rejections = 0;
 unsigned legacy_jitter_switches = 0, adaptive_jitter_switches = 0;
 std::uint64_t structured_noise_reference_equalities = 0;
 std::string structured_noise_diagnostics;
@@ -214,6 +215,67 @@ void TestSaturatedEndpointFit() {
          "constrained endpoint fit improves over independently clipped regression");
 }
 
+void TestConservativeRoundingBound() {
+  std::uint32_t random = 0x753ac19bu;
+  const auto next = [&] { random = random * 1664525u + 1013904223u; return unsigned(random >> 24); };
+  unsigned negative_controls = 0;
+  for (unsigned trial = 0; trial < 512; ++trial) {
+    const std::array<unsigned, 3> fg{next(), next(), next()}, bg{next(), next(), next()};
+    constexpr std::array<unsigned, 3> weights{2, 4, 1};
+    std::uint64_t exact_unrounded_numerator = 0, rounded_error = 0;
+    for (unsigned sample = 0; sample < 32; ++sample) {
+      const unsigned coverage = next();
+      for (unsigned channel = 0; channel < 3; ++channel) {
+        const int source = static_cast<int>(next());
+        const unsigned mixture = fg[channel] * coverage + bg[channel] * (255u - coverage);
+        const auto residual = static_cast<std::int64_t>(source * 255) - mixture;
+        exact_unrounded_numerator += weights[channel] * static_cast<std::uint64_t>(residual * residual);
+        const int rounded = static_cast<int>((mixture + 127u) / 255u);
+        const int delta = source - rounded;
+        rounded_error += weights[channel] * static_cast<unsigned>(delta * delta);
+      }
+    }
+    // The independent oracle sums exact integer numerators, rather than the
+    // implementation's expanded floating-point sufficient statistics.
+    const double error = static_cast<double>(exact_unrounded_numerator) / (255.0 * 255.0);
+    const double bound = 4 * std::max(0.0, error - std::sqrt(224.0 * error)) - 64.0;
+    Expect(bound <= 4.0 * static_cast<double>(rounded_error), "rounded-color pruning bound must be conservative");
+    if (error > static_cast<double>(rounded_error)) ++negative_controls;
+  }
+  Expect(negative_controls > 0, "unadjusted continuous error would reject some rounded reconstructions incorrectly");
+}
+
+void TestUnprunedFitterOracle() {
+  const auto atlas = TestAtlas();
+  ModeQuantizer truecolor(ColorMode::TrueColor), rgb(ColorMode::Rgb1024), indexed(ColorMode::Indexed16);
+  OklabQuantizer perceptual(ColorMode::Indexed16);
+  const std::array<const ColorQuantizer*, 4> quantizers{&truecolor, &rgb, &indexed, &perceptual};
+  std::uint32_t random = 0x3f27cd91u;
+  const auto next = [&] { random = random * 1664525u + 1013904223u; return static_cast<std::uint8_t>(random >> 24); };
+  for (unsigned trial = 0; trial < 96; ++trial) {
+    std::array<Rgb8, kAtlasSamples> samples{};
+    if (trial % 3 == 0) {
+      const auto& mask = atlas.masks()[1 + (trial * 13) % (atlas.masks().size() - 1)];
+      samples = Painted(mask, {next(), next(), next()}, {next(), next(), next()});
+    } else {
+      for (auto& p : samples) p = {next(), next(), next()};
+    }
+    for (auto style : {AdaptiveStyle::Ui, AdaptiveStyle::Detail, AdaptiveStyle::Motion}) {
+      for (unsigned quality = 0; quality <= 2; ++quality) {
+        for (const auto* quantizer : quantizers) {
+          AdaptiveFitStats stats;
+          const auto actual = atlas.Fit(samples, *quantizer, style, quality, &stats);
+          const auto reference = atlas.FitReference(samples, *quantizer, style, quality);
+          Expect(actual == reference, "optimized fitting differs from full unpruned oracle at trial " + std::to_string(trial));
+          ++fitter_equalities;
+          lower_bound_rejections += stats.lower_bound_rejections;
+        }
+      }
+    }
+  }
+  Expect(lower_bound_rejections > 0, "oracle matrix exercises conservative candidate pruning");
+}
+
 void TestIndependentSourceCellMapping() {
   const auto atlas = TestAtlas();
   constexpr int width = 12, height = 16;
@@ -355,7 +417,10 @@ void TestStructuredNoiseAndScrolling() {
                "structured-noise and scrolling incremental/full equality");
         Expect(cache.Render(image.view(), transform, mode, config) == full &&
                cache.stats().reused_cells == 1, "structured-noise exact repeated-source reuse");
-        structured_noise_reference_equalities += 3;
+        auto reference_config = config; reference_config.adaptive_reference = true;
+        Expect(RenderGlyphs(image.view(), transform, mode, reference_config) == full,
+               "structured-noise optimized/unpruned complete-frame equality");
+        structured_noise_reference_equalities += 4;
         Expect(stats.candidate_masks <= budget.total() &&
                stats.block_candidates <= budget.blocks &&
                stats.braille_candidates <= budget.braille &&
@@ -455,6 +520,14 @@ void TestIncrementalSourceChanges() {
   Expect(rejected, "invalid adaptive quality cannot publish a cache state");
   config.adaptive_quality = 1; config.adaptive_atlas = &atlas;
   Expect(cache.Render(view, transform, GlyphMode::AdaptiveUi, config) == first, "valid cache recovery after rejected settings");
+  config.adaptive_reference = true;
+  const auto reference = cache.Render(view, transform, GlyphMode::AdaptiveUi, config);
+  Expect(cache.stats().full_render && reference == first &&
+         reference == RenderGlyphs(view, transform, GlyphMode::AdaptiveUi, config),
+         "switch to unpruned oracle invalidates cache and preserves complete frame");
+  config.adaptive_reference = false;
+  Expect(cache.Render(view, transform, GlyphMode::AdaptiveUi, config) == reference && cache.stats().full_render,
+         "switch back from oracle invalidates cache and preserves complete frame");
 }
 
 }  // namespace
@@ -465,12 +538,16 @@ int main() {
     TestGeometricMaskOracle();
     TestMeasuredFamiliesAndBudgets();
     TestSaturatedEndpointFit();
+    TestConservativeRoundingBound();
+    TestUnprunedFitterOracle();
     TestIndependentSourceCellMapping();
     TestJitterAndNoHistory();
     TestStructuredNoiseAndScrolling();
     TestIncrementalSourceChanges();
     std::cout << "{\"suite\":\"adaptive-glyph-v1\",\"passed\":true,\"assertions\":" << checks
               << ",\"full_reference_equalities\":" << equality_frames
+              << ",\"unpruned_fitter_equalities\":" << fitter_equalities
+              << ",\"lower_bound_rejections_exercised\":" << lower_bound_rejections
               << ",\"flat_jitter_legacy_glyph_switches\":" << legacy_jitter_switches
               << ",\"flat_jitter_adaptive_glyph_switches\":" << adaptive_jitter_switches
               << ",\"structured_noise_reference_equalities\":" << structured_noise_reference_equalities

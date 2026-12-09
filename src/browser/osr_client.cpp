@@ -405,6 +405,15 @@ bool OsrClient::Navigate(const BrowserCommand& command) {
     case BrowserAction::Reload: browser_->Reload(); break;
     case BrowserAction::HardReload: browser_->ReloadIgnoreCache(); break;
     case BrowserAction::Stop: browser_->StopLoad(); break;
+    case BrowserAction::Repaint: {
+      // The shared admission guard above rejects pre-create, closing and failed
+      // clients. Acceptance means a real CEF view invalidation was requested;
+      // callers must still wait for a newer OnPaint generation.
+      const auto host = browser_->GetHost();
+      if (!host) return false;
+      host->Invalidate(PET_VIEW);
+      break;
+    }
     case BrowserAction::Help:
       Notice("open/back/forward/reload | find/next/prev/clear | zoom-in/out/reset | copy/cut/paste/select-all/undo/redo | render | perf");
       break;

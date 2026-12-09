@@ -46,6 +46,9 @@ struct RenderConfig {
   // Null selects the explicitly uncalibrated geometric-block fallback.
   const AdaptiveGlyphAtlas* adaptive_atlas = nullptr;
   unsigned adaptive_quality = 1;     // 0..2, bounded candidate search
+  // Internal qualification seam, not a production UI/profile option. Uses
+  // the same candidates with full per-pixel scoring and no pruning shortcut.
+  bool adaptive_reference = false;
 };
 
 // Optional pixel-derived glyph encoders. HalfBlock always delegates to the
@@ -102,6 +105,7 @@ class IncrementalGlyphRenderer {
   Rgb8 background_{};
   unsigned dither_strength_ = 0;
   unsigned adaptive_quality_ = 1;
+  bool adaptive_reference_ = false;
   bool perceptual_ = false;
   std::vector<GlyphMask> atlas_masks_;
   std::vector<GlyphMask> adaptive_masks_;

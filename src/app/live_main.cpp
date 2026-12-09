@@ -49,6 +49,7 @@
 #include "render/halfblock_renderer.h"
 #include "render/render_types.h"
 #include "runtime/frame_scheduler.h"
+#include "runtime/recent_performance.h"
 #include "runtime/timing_series.h"
 #include "runtime/telemetry.h"
 #include "runtime/process_metrics.h"
@@ -989,6 +990,8 @@ void WriteReport(const std::filesystem::path& path,
       << ",\"atlas_fingerprint\":\"" << evidence.atlas_fingerprint << "\""
       << ",\"incremental\":" << (options.incremental_render ? "true" : "false")
       << ",\"incremental_verify\":" << (options.verify_incremental ? "true" : "false")
+      << ",\"incremental_reference_kind\":\"" << (asciiomium::render::IsAdaptiveGlyphMode(options.glyph_mode)
+          ? "unpruned-adaptive-fit-v1" : "legacy-full-render") << "\""
       << ",\"incremental_sampled_cells\":" << evidence.incremental_sampled_cells
       << ",\"incremental_reused_cells\":" << evidence.incremental_reused_cells
       << ",\"incremental_full_frames\":" << evidence.incremental_full_frames
@@ -1488,20 +1491,31 @@ int BrowserProcessMain(Options options, const CefMainArgs& main_args,
     if (options.telemetry_enabled) process_start = asciiomium::runtime::ReadProcessSnapshot();
     const auto started = Clock::now();
     measurement_started = started;
+    asciiomium::runtime::RecentPerformanceWindow recent_performance;
+    recent_performance.Reset(started);
     auto last_geometry_poll = started;
     auto next_full_repaint = started + std::chrono::milliseconds(options.full_repaint_ms);
     std::optional<Clock::time_point> previous_frame_started;
 
     auto host_command = [&](const asciiomium::browser::BrowserCommand& command) {
       if (command.action == asciiomium::browser::BrowserAction::Diagnostics) {
-        const double seconds = std::chrono::duration<double>(Clock::now() - started).count();
-        const auto& counts = scheduler.stats(); std::ostringstream status;
-        status << std::fixed << std::setprecision(1) << (seconds > 0 ? counts.rendered_frames / seconds : 0.0)
-               << " rendered fps; " << (seconds > 0 ? evidence.total_vt_bytes / seconds / 1024.0 : 0.0)
-               << " KiB/s; " << counts.coalesced_source_generations << " coalesced; ";
-        if (options.telemetry_enabled && evidence.frame_timing.count()) status << "frame p95 " << evidence.frame_timing.percentile_ms(0.95) << " ms; ";
-        const auto cells = evidence.incremental_reused_cells + evidence.incremental_sampled_cells;
-        if (cells) status << (100.0 * evidence.incremental_reused_cells / cells) << "% cell reuse; ";
+        const auto recent = recent_performance.Snapshot(Clock::now());
+        std::ostringstream status;
+        status << std::fixed << std::setprecision(1);
+        if (!recent.clock_valid || recent.capacity_limited || recent.counters_overflowed) {
+          status << "Recent throughput unavailable; ";
+        } else if (!recent.rendered_fps) {
+          status << "Recent throughput warming up; ";
+        } else {
+          status << *recent.rendered_fps << " rendered fps; "
+                 << *recent.serialized_bytes_per_second / 1024.0 << " encoded KiB/s; ";
+          if (recent.frame_p95_ms) status << "frame p95 " << *recent.frame_p95_ms << " ms; ";
+          if (recent.cell_reuse_fraction) status << 100.0 * *recent.cell_reuse_fraction << "% reuse; ";
+          status << "last " << recent.window_seconds << "s";
+          if (recent.warming_up) status << " warming";
+          if (recent.stale) status << " idle";
+          status << "; ";
+        }
         status << "cap " << options.fps << ' ' << (options.deadline_pacing ? "deadline" : "completion");
         client->Notice(status.str()); return;
       }
@@ -1535,6 +1549,7 @@ int BrowserProcessMain(Options options, const CefMainArgs& main_args,
         // Commit safety before optional diagnostic string allocation: no stale
         // previous display or old glyph/mask export may survive a settings change.
         incremental.Reset(); have_terminal_frame = false; force_full_repaint = true;
+        recent_performance.Reset(Clock::now());
         scheduler.RequestRefresh(); ++evidence.settings_changes; applied = true;
         next_full_repaint = Clock::now() + std::chrono::milliseconds(options.full_repaint_ms);
         resources->Record(&evidence); RecordGeometry(viewport_snapshot, &evidence);
@@ -1556,6 +1571,7 @@ int BrowserProcessMain(Options options, const CefMainArgs& main_args,
       scheduler.RequestRefresh();
       terminal_geometry_usable = false;
       have_terminal_frame = false;
+      recent_performance.Reset(Clock::now());
       ++evidence.geometry_invalidations;
       for (const auto& release : pointer_controller.CancelCapture()) {
         if (client->SendPointerEvent(release)) { ++evidence.pointer_cef_events; ++evidence.input_cef_events; }
@@ -1878,8 +1894,10 @@ int BrowserProcessMain(Options options, const CefMainArgs& main_args,
           evidence.incremental_renderer_timing.AddMilliseconds(Milliseconds(renderer_started, renderer_finished));
         if (options.verify_incremental) {
           const auto reference_started = options.telemetry_enabled ? Clock::now() : Clock::time_point{};
+          auto reference_config = render_config;
+          reference_config.adaptive_reference = asciiomium::render::IsAdaptiveGlyphMode(options.glyph_mode);
           const auto reference = asciiomium::render::RenderGlyphs(
-              source_view, *viewport_snapshot.transform, options.glyph_mode, render_config);
+              source_view, *viewport_snapshot.transform, options.glyph_mode, reference_config);
           const auto reference_finished = options.telemetry_enabled ? Clock::now() : Clock::time_point{};
           if (terminal_frame != reference)
             throw std::runtime_error("incremental renderer differs from full reference");
@@ -1999,6 +2017,12 @@ int BrowserProcessMain(Options options, const CefMainArgs& main_args,
       }
       scheduler.MarkRendered(write_finished,
                              presentation.presentation_generation);
+      const auto recent_sampled = options.incremental_render
+          ? incremental.stats().sampled_cells : terminal_frame.size();
+      const auto recent_reused = options.incremental_render
+          ? incremental.stats().reused_cells : 0;
+      (void)recent_performance.AddFrame(write_finished, payload.size(),
+          Milliseconds(frame_started, write_finished), recent_sampled, recent_reused);
       if (options.telemetry_enabled) {
         evidence.frame_timing.AddMilliseconds(Milliseconds(frame_started, write_finished));
         if (previous_frame_started) evidence.frame_interval_timing.AddMilliseconds(Milliseconds(*previous_frame_started, frame_started));

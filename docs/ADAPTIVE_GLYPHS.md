@@ -118,6 +118,40 @@ current cell or promise connected typography across arbitrary terminal-cell
 boundaries. Retaining that boundary makes exact incremental correctness and
 tile-independent reference comparison practical.
 
+## Exact candidate pruning and the unpruned oracle
+
+The optional implementation optimization preserves the adaptive-v1 candidate
+order, budgets, endpoint quantization and scoring objective. A feasible interior
+least-squares optimum can return before the four constrained boundary cases.
+For a candidate's quantized endpoints, sufficient statistics also compute the
+continuous weighted RGB residual E before the coverage blend rounds to bytes.
+
+There are 32 samples with channel weights 2, 4 and 1. Rounding changes each
+channel by at most one half code value, so the weighted rounding perturbation
+has squared norm at most 32 * (2 + 4 + 1) / 4 = 56. Cauchy-Schwarz therefore
+gives a conservative rounded-color residual bound of max(0, E - sqrt(224 * E)).
+The renderer multiplies it by the color-score weight 4, adds the fixed glyph
+structure penalty, subtracts a further 64 score units for floating-point
+roundoff, and rejects only when this bound cannot beat the current score.
+The nonnegative gradient term is omitted from the lower bound. A bound that
+ignores coverage rounding would be invalid; explicit negative controls cover
+that mistake.
+
+FitReference enumerates the same selected candidates, retains the original
+four-boundary endpoint fit and scores every pixel and gradient without
+lower-bound pruning or score-prefix exits. It does not search every possible
+glyph outside the declared budget. RenderConfig::adaptive_reference is an
+internal qualification seam with a separate incremental-cache identity; it is
+not a production CLI or profile setting.
+
+The native probe's timed path uses ordinary rendering. After both wall and
+CPU intervals end, its final complete-frame comparison uses this unpruned
+adaptive oracle on the same actual source, geometry, calibration, quality and
+quantizer. Reports identify that path as unpruned-adaptive-fit-v1. Legacy modes
+retain their established full renderer and legacy-full-render reference label.
+The mathematical bound and tests do not by themselves establish a speed gain;
+that requires matched actual-source timing receipts.
+
 ## Temporal semantics and damage authority
 
 The structural confidence margin discourages a busy glyph when a nearly flat
@@ -147,7 +181,15 @@ endpoint saturation, candidate budgets, single-cell glyph restrictions,
 fractional/odd/padded BGRA mapping, source alpha, palette changes, calibration
 changes, and exact incremental/full equality. Its machine-readable stdout
 retains assertion/equality counts and the specific flat-noise switch comparison.
-Synthetic test masks are not represented as installed-font observations.
+Four additional fixed controls cover a thin stroke, a low-contrast weave, a
+balanced diagonal and a vertically scrolling stroke, each with independent
+one-code-value RGB perturbations. All three adaptive policies receive the same
+4x8 nearest-sampled source at quality 2. The receipt retains each source-sequence
+fingerprint, actual candidate and selected-family counts, glyph/color/cell
+switches, source change and reconstruction error. Every frame is checked against
+full rendering, the incremental result and exact repeated-source reuse.
+Switching cases remain in the receipt; no universal jitter improvement is
+asserted. Synthetic test masks are not installed-font observations.
 
 The portable renderer probe can consume the exact uncompressed 32-bit BMP
 written by asciiomium_cef_capture. BMP dimension/extent/orientation validation is
@@ -181,7 +223,17 @@ writes and terminal rendering. Use the live paired campaign for those claims.
 The Python probe regression independently replays exported coverage into RGB,
 compares every SVG subregion, verifies top-down/bottom-up BMP and PPM parity,
 checks source/cell inventories and rejects malformed BMP, mask and option
-inputs. Its fixtures and SHA-256 values are deterministic.
+inputs. Independent expected RGBA fingerprints cover odd, single-row and
+single-column image dimensions, so a row inversion cannot hide behind a
+similar-looking fitted cell. Failed runs retain their controlled inputs,
+reports, cells and SVG under the test working directory's Testing/Temporary
+folder. Fixtures and SHA-256 values are deterministic.
+
+Coverage SVG and cell reconstructions use a normalized 4x8 lattice. For visual
+comparisons at a cell aspect other than 0.5, stretch the displayed cell width to
+the declared cell aspect while retaining the unscaled lattice for exact
+coverage verification. A lattice reconstruction is not an installed terminal
+font capture.
 
 Actual CEF fixture captures, full-frame VT decoding, Windows Debug/Release
 tests, extracted-package startup, installed-font appearance, real

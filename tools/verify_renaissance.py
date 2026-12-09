@@ -147,6 +147,7 @@ class Campaign:
         require(r["fixture_resolution"]=="executable-relative","fixture resolution changed")
         require(config["fixture_manifest_sha256"]==digest_file(self.fixtures/"MANIFEST.json"),"staged/source fixture manifests differ")
         require(r["renderer"]["incremental"] and r["renderer"]["incremental_verify"],"incremental oracle disabled")
+        require(r["renderer"]["incremental_reference_kind"]==("unpruned-adaptive-fit-v1" if mode.startswith("adaptive-") else "legacy-full-render"),"live independent fitter authority")
         frames=r["scheduler"]["rendered_frames"];output=r["telemetry"]["output"]
         require(output["rendered_frames"]==frames and output["frame_accounting_consistent"],"telemetry frame accounting")
         require(output["bytes_written_to_terminal"] is None,"headless terminal writes invented")
@@ -194,6 +195,8 @@ class Campaign:
                 and r["source_tree"]==self.args.expected_tree and r["source_dirty"] is False,"capture exact source")
         require(r["cef_runtime_matches_headers"] and not r["callbacks"]["failed"],"capture callback/CEF health")
         require(r["post_load_refresh"]["request_accepted"] and r["post_load_refresh"]["requested_action"]=="repaint","capture fresh repaint not requested")
+        require(0<r["post_load_refresh"]["baseline_generation"]<r["view"]["generation"],"capture must advance an existing real view")
+        require(r["repaint_admission"]["rejected_before_create"] and r["repaint_admission"]["rejected_after_close_request"],"capture repaint lifecycle admission")
         require(r["view"]["alpha_min"]==r["view"]["alpha_max"]==255,"capture opaque pixel contract")
         self.identities.add(r["source_tree"])
         width,height,pixels,rgba_fingerprint=bmp_rgb(image);require((width,height)==(960,540),"capture extent")
@@ -218,6 +221,7 @@ class Campaign:
                 and r["source_tree"]==self.args.expected_tree,"native probe source identity")
         self.identities.add(r["source_tree"])
         require(r["final_full_reference_equal"] and r["samples"]==samples,"native full-reference parity")
+        require(r["full_reference_kind"]==("unpruned-adaptive-fit-v1" if mode.startswith("adaptive-") else "legacy-full-render"),"native independent fitter authority")
         require(r["columns"]==columns and r["rows"]==rows and r["quality"]==quality,"native requested settings")
         require(r["encoder"]==ENCODERS[mode] and r["cell_aspect"]==aspect and r["incremental"]==incremental,"native mode/aspect/cache drift")
         require(data["columns"]==columns and data["rows"]==rows and len(data["cells"])==columns*rows,"exported cell geometry")
@@ -237,7 +241,7 @@ class Campaign:
                "cells_sha256":digest_file(cells),"svg_verified":svg_requested,
                "average_ms":r["average_ms"],"p50_ms":r["p50_ms"],"p95_ms":r["p95_ms"],"p99_ms":r["p99_ms"],
                "process_cpu_ms":r["process_cpu_ms"],"families":r["final_glyph_families"],
-               "scope":r["scope"],"sample_count":samples,"incremental":incremental}
+               "scope":r["scope"],"full_reference_kind":r["full_reference_kind"],"sample_count":samples,"incremental":incremental}
         self.report["native_cases"].append(entry)
         write_json(self.output/"summary.json",self.report)
     def gallery(self):
@@ -266,7 +270,7 @@ let candidate=cases.find(x=>x.label===byId('mode').value),ref=cases.find(x=>x.la
 byId('source').src=data.captures.find(x=>x.fixture===f).preview;
 byId('candidate').src=candidate.preview;byId('reference').src=ref.preview;
 byId('candidate').style.width=byId('reference').style.width=(g[0]*8)+'px';
-byId('candidateCaption').textContent=m+' — '+g.join('×')+' terminal cells';
+byId('candidateCaption').textContent=candidate.label+' — '+g.join('×')+' terminal cells';
 byId('detail').textContent=JSON.stringify({p50_ms:candidate.p50_ms,p95_ms:candidate.p95_ms,p99_ms:candidate.p99_ms,families:candidate.families,report:candidate.report},null,2);}
 ['fixture','grid','mode'].forEach(id=>byId(id).onchange=update);byId('mode').value='ui-consolas';update();</script>"""
         (self.output/"visual-atlas.html").write_text(page.replace("DATA",data),encoding="utf8")

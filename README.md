@@ -36,7 +36,7 @@ The initial visual baseline is **half-block rendering** (`▀`/`▄`): each term
 
 ASCIIomium is not a text-mode HTML renderer and does not reinterpret page semantics. Chromium remains authoritative for HTML, CSS, JavaScript, layout, fonts, canvas, SVG, media, networking, cookies, storage, and browser behaviour. ASCIIomium is a strange display-and-input adapter attached to a real browser engine.
 
-That distinction is deliberate. The first proof of concept should be able to display and interact with arbitrary ordinary webpages before the project experiments with smarter glyph selection, perceptual quantisation, dithering, DOM-aware text recovery, or GPU-assisted conversion.
+That distinction is deliberate. Rendering experiments consume actual CEF pixels; browser interaction remains native Chromium behavior. Qualification uses controlled local fixtures while the development security boundary remains in effect.
 
 ## Current bootstrap
 
@@ -47,6 +47,76 @@ It pins CEF `151.3.17+gf059e67+chromium-151.0.7922.138`, captures newest-frame B
 The practical live default is **U+2580 half-blocks, box-average sampling, 1024 colours, a 20 FPS terminal cap, a 60 FPS CEF OSR cap, aspect-preserving contain fit, and a 0.5 cell width/height ratio**. Static pages stop producing terminal frames once the source stops changing; terminal resize republishes the shared viewport transform and forces a resample without inventing a browser frame or resizing the fixed CEF viewport.
 
 The live input stack now decodes keyboard/UTF-8 plus SGR terminal pointer reports and forwards them into CEF. Pointer precision is intentionally terminal-cell granular and uses the same authoritative viewport transform as rendering.
+
+## Renaissance 003 — experimental / Draft / HOLD
+
+This candidate extends the independently qualified [PR #46](https://github.com/techrote/ASCIIomium/pull/46) reference at source
+`935d90461b8c9a2f2edc04391d54a0656690f593`, tree
+`82d9cbfd80d4bb4e20f87d35f43bf13437abcd02`. The [retained predecessor work and qualification receipts](https://github.com/techrote/ASCIIomium/blob/935d90461b8c9a2f2edc04391d54a0656690f593/docs/TERMINAL_BROWSER_RENAISSANCE_002.md)
+describe that predecessor; its December 5 results are not measurements of this candidate.
+Legacy half-block, quadrant, Braille and ASCII-atlas rendering remain available.
+New adaptive algorithms and transport/scheduling choices are opt-in.
+
+Use the bundled local fixtures for evaluation. This remains an unsigned,
+sandbox-disabled development browser with the existing navigation, popup,
+permission, media, download and runtime-custody boundaries. No physical Windows
+Terminal performance or readability acceptance is implied by the mode names.
+
+```powershell
+.\build\bin\RELEASE\asciiomium_live.exe --private --fixture render-lab `
+  --render-profile ui --render-settings .\build\owner-render-settings.txt `
+  --report .\build\owner-render-lab.json
+```
+
+Press **Ctrl+Alt+O**, enter one command, then press Enter:
+
+| Command | Rendering policy |
+| --- | --- |
+| `render profile reference` | Original half-block defaults, 1024 colours, full VT, completion pacing and a 20 FPS cap. |
+| `render profile ui` | Adaptive UI quality 1, 1024 colours and a 30 FPS cap. |
+| `render profile detail` | Adaptive detail quality 2, true colour and a 30 FPS cap. |
+| `render profile smooth` | Legacy half-block pixels, 1024 colours and a 60 FPS cap. |
+
+The three new profiles select incremental rendering, compact VT and deadline
+pacing. Caps are requests, not achieved rates. `smooth` keeps the cheaper
+half-block renderer; select `render glyph adaptive-motion` to try the separate
+adaptive motion algorithm. The historical `text`, `photo`, `motion` and `art`
+profiles are still available. Startup profiles precede explicit overrides;
+later flags win.
+
+Use `render quality 0`, `render quality 1` or `render quality 2` to adjust adaptive
+sampling/candidate budgets. Other controls include `render filter linear-box`,
+`render emitter compact`, `render pacing deadline` and `render fps 30`.
+`render show` displays settings. `perf` reports completed-frame rate, encoded
+KiB/s, cell reuse and frame p95 over the most recent two seconds, with warm-up
+and idle states identified. Settings and geometry changes reset that window.
+Encoded bytes describe VT payloads, not measured terminal flush throughput.
+`render defaults` restores the original policy.
+
+Adaptive modes use disclosed structural masks when font identity is unknown.
+After selecting a profile, `render font Consolas` measures that installed font
+through GDI; `render font auto` returns to the structural fallback. The process
+checks glyph availability and cell advance, but GDI coverage does not establish
+Windows Terminal's font rasterization or single-cell appearance. Compare actual
+readability, including cases where half-block is clearer.
+
+`render save` writes rendering preferences only when an explicit
+`--render-settings PATH` was supplied; restart with that same path to reload
+them. Command editing supports UTF-8, cursor movement and bounded session-only
+Up/Down recall. `undo` and `redo` join the existing focused-frame editing
+commands. Native pointer handling tracks admitted capture, outside release,
+double/triple clicks and viewport changes; the local `interaction` fixture
+exercises a real child-frame editor.
+
+See the [adaptive renderer contract](docs/ADAPTIVE_GLYPHS.md),
+[terminal throughput contract and evidence](docs/TERMINAL_THROUGHPUT_003.md),
+[integration and comparison rules](docs/TERMINAL_BROWSER_RENAISSANCE_003.md),
+and [physical owner acceptance procedure](docs/OWNER_TERMINAL_ACCEPTANCE_003.md).
+Exact-source automated receipts and retained failures govern qualification.
+Installed-font appearance, real clipboard/typing/scrolling, ten visible
+restorations, resize and a continuous 30-minute physical session remain separate
+owner gates. The portable evaluator also carries the owner procedure and original
+failure receipts for offline use.
 
 ## Run the live browser
 
@@ -78,11 +148,11 @@ disabled unless you explicitly select `--downloads DIR`.
 See [Browser runtime](docs/BROWSER_RUNTIME.md) for the exact navigation,
 profile, popup, download, permission and TLS policies and qualification gates.
 
-A real URL can be rendered through the same path:
+A second controlled local page uses the same live browser path:
 
 ```powershell
 .\build\bin\RELEASE\asciiomium_live.exe `
-  --url https://example.com/ `
+  --private --fixture render-lab `
   --fps 15 --colors 1024
 ```
 
@@ -152,7 +222,7 @@ readability and appearance before treating it as a default.
 Open the command row with Ctrl+Alt+O. Besides existing navigation commands,
 `find TEXT`, `find-next`, `find-prev`, `find-clear` use Chromium's
 native find-in-page support; `zoom-in`, `zoom-out`, `zoom-reset` use its
-native zoom APIs. `copy`, `cut`, `paste`, `select-all` are explicit
+native zoom APIs. `copy`, `cut`, `paste`, `select-all`, `undo` and `redo` are explicit
 focused-frame editing requests, not direct OS clipboard access. Type
 `help` for a concise command reminder. No search or clipboard content is
 written to reports. Physical selection, clipboard and IME validation remains
@@ -327,13 +397,13 @@ The 512/1024 modes remain RGB colours and use true-colour SGR after quantisation
 
 ## Deterministic web fixtures
 
-`fixtures/web/` contains five local, network-isolated pages covering flat UI, colour ramps, embedded raster imagery, motion/scroll and input/focus. Stable `id`/`data-*` targets support later input diagnostics, including targets near all four viewport corners and centre. `MANIFEST.json` records exact Git blob hashes so the corpus is reproducible across benchmark runs.
+`fixtures/web/` contains local, network-isolated pages covering flat UI, colour ramps, embedded raster imagery, motion/scroll, input/focus, creative media, small-text/diagram rendering and child-frame interaction. Stable `id`/`data-*` targets support later input diagnostics, including targets near all four viewport corners and centre. `MANIFEST.json` records exact Git blob hashes so the corpus is reproducible across benchmark runs.
 
 ## CEF source-frame model
 
 The baseline CEF integration uses CPU windowless rendering and copies callback-owned pixels into one bounded newest-view buffer plus one separately tracked newest-popup buffer. Historical paint generations are not queued. View resize is accepted only after a fresh post-resize `OnPaint` arrives with the requested dimensions.
 
-The live layer polls only lightweight generation metadata until a render slot is due. It then takes one coherent view/popup snapshot, composites the popup using CEF's premultiplied-alpha semantics, renders the newest presentation, and counts skipped intermediate generations as coalesced. The full-frame VT emitter remains the correctness reference until differential emission is introduced later.
+The live layer polls only lightweight generation metadata until a render slot is due. It then takes one coherent view/popup snapshot, composites the popup using CEF's premultiplied-alpha semantics, renders the newest presentation, and counts skipped intermediate generations as coalesced. The full-frame VT emitter remains the correctness reference for differential and compact output.
 
 For this milestone the direct executable is built with the CEF sandbox disabled. That is an explicit temporary bootstrap exception caused by the conventional direct-`libcef` architecture established in issue #2; it is documented in [`docs/CEF_OSR.md`](docs/CEF_OSR.md) and is not the intended distribution security posture.
 

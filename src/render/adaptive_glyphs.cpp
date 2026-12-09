@@ -54,7 +54,7 @@ unsigned StructurePenalty(AdaptiveStyle style, AdaptiveGlyphFamily family, unsig
 // unconstrained endpoints is not optimal when either endpoint saturates. The
 // optimum is interior or on one of these four one-dimensional box edges.
 std::pair<std::uint8_t,std::uint8_t> FitChannel(double alpha_sum, double alpha_square,
-    double value_sum, double alpha_value_sum) noexcept {
+    double value_sum, double alpha_value_sum, bool optimized) noexcept {
   const double a=alpha_square, b=alpha_sum-alpha_square;
   const double c=kAtlasSamples-2.0*alpha_sum+alpha_square;
   const double u=alpha_value_sum,v=value_sum-alpha_value_sum,det=a*c-b*b;
@@ -65,7 +65,14 @@ std::pair<std::uint8_t,std::uint8_t> FitChannel(double alpha_sum, double alpha_s
     const double cost=a*fg*fg+2.0*b*fg*bg+c*bg*bg-2.0*(u*fg+v*bg);
     if(cost<best) {best=cost;best_fg=fg;best_bg=bg;}
   };
-  if(det>1e-10) consider((u*c-v*b)/det,(v*a-u*b)/det);
+  if(det>1e-10) {
+    const double fg=(u*c-v*b)/det,bg=(v*a-u*b)/det;
+    // An interior optimum of this positive-definite quadratic is globally
+    // optimal on the box too. Keep the edge enumeration in the oracle.
+    if(optimized && fg>=0 && fg<=255 && bg>=0 && bg<=255)
+      return {Channel(fg),Channel(bg)};
+    consider(fg,bg);
+  }
   if(c>1e-10) {
     consider(0,std::clamp(v/c,0.0,255.0));
     consider(255,std::clamp((v-b*255.0)/c,0.0,255.0));
@@ -203,12 +210,23 @@ std::uint64_t AdaptiveGlyphAtlas::fingerprint() const noexcept {
 
 TerminalCell AdaptiveGlyphAtlas::Fit(const std::array<Rgb8,kAtlasSamples>& samples,
     const ColorQuantizer& quantizer,AdaptiveStyle style,unsigned quality,AdaptiveFitStats* output_stats) const noexcept {
+  return FitImpl(samples,quantizer,style,quality,output_stats,true);
+}
+TerminalCell AdaptiveGlyphAtlas::FitReference(const std::array<Rgb8,kAtlasSamples>& samples,
+    const ColorQuantizer& quantizer,AdaptiveStyle style,unsigned quality,AdaptiveFitStats* output_stats) const noexcept {
+  return FitImpl(samples,quantizer,style,quality,output_stats,false);
+}
+TerminalCell AdaptiveGlyphAtlas::FitImpl(const std::array<Rgb8,kAtlasSamples>& samples,
+    const ColorQuantizer& quantizer,AdaptiveStyle style,unsigned quality,AdaptiveFitStats* output_stats,
+    bool optimized) const noexcept {
   AdaptiveFitStats fit_stats;
   std::array<double,3> sum{};
+  std::array<double,3> square_sum{};
   std::array<unsigned,kAtlasSamples> luminance{};
   std::array<std::array<double,3>,8> coarse{};
   for(std::size_t i=0;i<samples.size();++i) {
     const auto p=samples[i];sum[0]+=p.r;sum[1]+=p.g;sum[2]+=p.b;luminance[i]=Luma(p);
+    square_sum[0]+=unsigned(p.r)*p.r; square_sum[1]+=unsigned(p.g)*p.g; square_sum[2]+=unsigned(p.b)*p.b;
     const auto x=static_cast<int>(i%kAtlasColumns),y=static_cast<int>(i/kAtlasColumns);
     auto& c=coarse[static_cast<std::size_t>((y/2)*2+x/2)];c[0]+=p.r*0.25;c[1]+=p.g*0.25;c[2]+=p.b*0.25;
   }
@@ -291,15 +309,36 @@ TerminalCell AdaptiveGlyphAtlas::Fit(const std::array<Rgb8,kAtlasSamples>& sampl
     const auto index=candidates[candidate];const auto& mask=masks_[index];const auto& st=stats_[index];
     std::array<double,3> dot{};
     for(std::size_t i=0;i<samples.size();++i) {dot[0]+=st.alpha[i]*samples[i].r;dot[1]+=st.alpha[i]*samples[i].g;dot[2]+=st.alpha[i]*samples[i].b;}
-    const auto red=FitChannel(st.sum,st.square,sum[0],dot[0]);
-    const auto green=FitChannel(st.sum,st.square,sum[1],dot[1]);
-    const auto blue=FitChannel(st.sum,st.square,sum[2],dot[2]);
+    const auto red=FitChannel(st.sum,st.square,sum[0],dot[0],optimized);
+    const auto green=FitChannel(st.sum,st.square,sum[1],dot[1],optimized);
+    const auto blue=FitChannel(st.sum,st.square,sum[2],dot[2],optimized);
     const auto fg=quantizer.Quantize({red.first,green.first,blue.first});
     const auto bg=quantizer.Quantize({red.second,green.second,blue.second});
     ++fit_stats.scored_masks;if(fg==bg)continue;
     const TerminalCell cell{mask.glyph,fg,bg};
     const unsigned penalty=StructurePenalty(style,AdaptiveFamily(mask.glyph),st.transitions);
-    const auto score=Score(samples,luminance,&mask,cell,edge_weight,penalty,best_score);
+    if(optimized) {
+      // Continuous coverage residual from sufficient statistics. Integer
+      // reconstruction can move each channel by at most half a code value.
+      // Cauchy-Schwarz gives a conservative rounded-color lower bound:
+      // max(0,E-sqrt(32*(2+4+1)*E)). The omitted positive roundoff-square term,
+      // omitted nonnegative gradient error, and extra 64-unit margin all make
+      // this bound looser, never a visual-quality shortcut.
+      const std::array<double,3> foreground{double(fg.rgb.r),double(fg.rgb.g),double(fg.rgb.b)};
+      const std::array<double,3> background{double(bg.rgb.r),double(bg.rgb.g),double(bg.rgb.b)};
+      constexpr std::array<double,3> weight{2,4,1};
+      double error=0;
+      for(std::size_t k=0;k<3;++k) {
+        const double b=background[k],d=foreground[k]-b;
+        const double channel_error=square_sum[k]+kAtlasSamples*b*b+st.square*d*d+
+            2*b*d*st.sum-2*b*sum[k]-2*d*dot[k];
+        error+=weight[k]*std::max(0.0,channel_error);
+      }
+      const double lower_bound=4*std::max(0.0,error-std::sqrt(224.0*error))+penalty-64.0;
+      if(lower_bound>=static_cast<double>(best_score)) {++fit_stats.lower_bound_rejections;continue;}
+    }
+    const auto score=Score(samples,luminance,&mask,cell,edge_weight,penalty,
+        optimized?best_score:std::numeric_limits<std::uint64_t>::max());
     if(score<best_score){best_score=score;best=cell;}
   }
   if(output_stats) *output_stats=fit_stats;

@@ -71,6 +71,22 @@ void PaintBoundary() {
           !store->SnapshotPopup().has_pixels(), "invalid popup buffer is rejected inside callback");
 }
 
+void RepaintAdmissionBoundary() {
+  auto store = std::make_shared<SourceFrameStore>();
+  CefRefPtr<OsrClient> client(new OsrClient(store, 4, 4));
+  BrowserCommand repaint;
+  repaint.action = BrowserAction::Repaint;
+  Require(!client->Navigate(repaint),
+          "repaint is rejected before any CEF browser exists");
+  client->CloseBrowser();
+  Require(!client->Navigate(repaint),
+          "repaint is rejected after a before-created close request");
+  client->OnBeforeClose(nullptr);
+  Require(client->closed() && !client->Navigate(repaint) &&
+          store->SnapshotState().view_generation == 0,
+          "closed client rejects repaint without inventing source pixels");
+}
+
 void DiagnosticBoundary() {
   const std::u16string huge_text(1024 * 1024, u'x');
   const CefString huge(huge_text);
@@ -151,6 +167,8 @@ int main() {
   test_diagnostics::Configure();
   test_diagnostics::Stage("OSR paint boundaries");
   PaintBoundary();
+  test_diagnostics::Stage("OSR repaint admission");
+  RepaintAdmissionBoundary();
   test_diagnostics::Stage("OSR diagnostic boundaries");
   DiagnosticBoundary();
   if (failures != 0) return 1;

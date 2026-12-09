@@ -162,6 +162,8 @@ set_target_properties(asciiomium_benchmark_support PROPERTIES FOLDER "ASCIIomium
 add_library(asciiomium_runtime STATIC
   src/runtime/frame_scheduler.cpp
   src/runtime/frame_scheduler.h
+  src/runtime/recent_performance.cpp
+  src/runtime/recent_performance.h
   src/runtime/timing_series.cpp
   src/runtime/timing_series.h
   src/runtime/process_metrics.cpp
@@ -602,3 +604,9 @@ target_link_libraries(asciiomium_telemetry_overhead PRIVATE asciiomium_runtime)
 target_compile_features(asciiomium_telemetry_overhead PRIVATE cxx_std_20)
 set_target_properties(asciiomium_telemetry_overhead PROPERTIES FOLDER "Tools")
 
+
+add_executable(recent_performance_tests tests/recent_performance_test.cpp)
+target_link_libraries(recent_performance_tests PRIVATE asciiomium_runtime)
+target_compile_features(recent_performance_tests PRIVATE cxx_std_20)
+set_target_properties(recent_performance_tests PROPERTIES FOLDER "Tests")
+add_test(NAME recent_performance COMMAND "$<TARGET_FILE:recent_performance_tests>")

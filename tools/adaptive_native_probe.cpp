@@ -403,7 +403,12 @@ int Run(const Options& options) {
   }
   const double wall_ms = Milliseconds(Clock::now() - wall_start);
   const auto cpu_finish = ProcessCpuMilliseconds();
-  const auto reference = RenderGlyphs(image.view(), transform, options.mode, config);
+  // This oracle is outside both renderer-sample and process-CPU intervals.
+  // Adaptive output is compared with unpruned full per-pixel scoring of the
+  // exact same bounded candidate set, source, masks and sampling policy.
+  auto reference_config = config;
+  reference_config.adaptive_reference = IsAdaptiveGlyphMode(options.mode);
+  const auto reference = RenderGlyphs(image.view(), transform, options.mode, reference_config);
   if (frame != reference) throw std::runtime_error("frozen-source full-reference inequality");
   const auto masks = EvidenceMasks(frame, options, atlas, legacy ? &*legacy : nullptr);
   const std::string coverage = IsAdaptiveGlyphMode(options.mode)
@@ -441,7 +446,9 @@ int Run(const Options& options) {
       << ",\"p95_ms\":" << Percentile(elapsed, 0.95) << ",\"p99_ms\":" << Percentile(elapsed, 0.99)
       << ",\"equivalent_renderer_fps\":" << 1000.0 * elapsed.size() / sum
       << ",\"sampled_cells\":" << sampled << ",\"reused_cells\":" << reused
-      << ",\"final_full_reference_equal\":true,\"working_set_bytes\":null"
+      << ",\"final_full_reference_equal\":true,\"full_reference_kind\":"
+      << Quote(IsAdaptiveGlyphMode(options.mode) ? "unpruned-adaptive-fit-v1" : "legacy-full-render")
+      << ",\"working_set_bytes\":null"
       << ",\"candidate_budget\":{\"blocks\":" << budget.blocks << ",\"braille\":" << budget.braille << ",\"printable\":" << budget.printable << "}"
       << ",\"final_glyph_families\":{\"unsupported\":" << families[0] << ",\"flat\":" << families[1]
       << ",\"block\":" << families[2] << ",\"braille\":" << families[3] << ",\"printable\":" << families[4] << "}"

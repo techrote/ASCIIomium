@@ -53,6 +53,9 @@ def invoke(probe, *args, succeed=True):
         check(completed.returncode == 0, completed.stderr or completed.stdout)
         result = json.loads(completed.stdout)
         check(result["final_full_reference_equal"] is True, "full-reference gate")
+        reference_kind = ("unpruned-adaptive-fit-v1" if result["encoder"].startswith("adaptive-")
+                          else "legacy-full-render")
+        check(result["full_reference_kind"] == reference_kind, "declared independent full-reference path")
         check(result["samples"] == len(result["renderer_samples_ms"]), "retained raw sample count")
         for key in ("source_load_ms", "wall_ms", "average_ms", "p50_ms", "p95_ms", "p99_ms"):
             check(isinstance(result[key], (int, float)) and result[key] >= 0, "nonnegative " + key)

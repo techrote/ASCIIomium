@@ -278,6 +278,8 @@ struct CaptureEvidence {
   bool load_complete = false;
   bool post_load_paint_observed = false;
   bool post_load_request_accepted = false;
+  bool repaint_rejected_before_create = false;
+  bool repaint_rejected_after_close_request = false;
   const char* post_load_requested_action = "none";
   bool closed_cleanly = false;
   bool resize_requested = false;
@@ -328,6 +330,10 @@ void WriteReport(const std::filesystem::path& path,
          << ",\"error_text\":\"" << JsonEscape(evidence.load_error_text)
          << "\",\"failed_url\":\"" << JsonEscape(evidence.failed_url)
          << "\"},\n"
+         << "  \"repaint_admission\":{\"rejected_before_create\":"
+         << (evidence.repaint_rejected_before_create ? "true" : "false")
+         << ",\"rejected_after_close_request\":"
+         << (evidence.repaint_rejected_after_close_request ? "true" : "false") << "},\n"
          << "  \"post_load_refresh\":{\"baseline_generation\":"
          << evidence.post_load_baseline_generation
          << ",\"requested_action\":\"" << evidence.post_load_requested_action << "\""
@@ -416,6 +422,10 @@ int BrowserProcessMain(const Options& options, const CefMainArgs& main_args,
       new asciiomium::browser::OsrClient(frame_store, options.width,
                                          options.height));
 
+  asciiomium::browser::BrowserCommand repaint;
+  repaint.action = asciiomium::browser::BrowserAction::Repaint;
+  evidence.repaint_rejected_before_create = !client->Navigate(repaint);
+
   CefWindowInfo window_info;
   window_info.SetAsWindowless(nullptr);
 
@@ -439,11 +449,13 @@ int BrowserProcessMain(const Options& options, const CefMainArgs& main_args,
 
   // A paint can arrive for the empty browser background before navigation has
   // completed. Do not let a later OnLoadEnd retroactively bless that stale
-  // image as capture evidence. First wait for main-frame load completion, then
-  // record the newest generation and explicitly request a fresh paint (or the
-  // requested resize) that must arrive after that baseline generation.
+  // image as capture evidence. First wait for main-frame load completion and an
+  // initial view paint, then request a fresh paint (or the requested resize).
+  // Requiring the first paint before invalidation also makes the two-paint
+  // frozen-fixture contract independent of a later animation or idle repaint.
   const bool loaded = PumpUntil(client, deadline, [&]() {
-    return client->load_complete();
+    return client->load_complete() &&
+           frame_store->SnapshotState().view_generation > 0;
   });
 
   evidence.load_complete = client->load_complete();
@@ -469,8 +481,6 @@ int BrowserProcessMain(const Options& options, const CefMainArgs& main_args,
       evidence.post_load_request_accepted = client->Resize(target_width, target_height);
     } else {
       evidence.post_load_requested_action = "repaint";
-      asciiomium::browser::BrowserCommand repaint;
-      repaint.action = asciiomium::browser::BrowserAction::Repaint;
       evidence.post_load_request_accepted = client->Navigate(repaint);
     }
   }
@@ -523,6 +533,12 @@ int BrowserProcessMain(const Options& options, const CefMainArgs& main_args,
   }
 
   client->CloseBrowser();
+  evidence.repaint_rejected_after_close_request = !client->Navigate(repaint);
+  if (!evidence.repaint_rejected_before_create ||
+      !evidence.repaint_rejected_after_close_request) {
+    std::cerr << "CEF repaint was admitted outside the live browser lifetime\n";
+    if (result == 0) result = 10;
+  }
   const auto close_deadline = std::chrono::steady_clock::now() +
                               std::chrono::seconds(5);
   while (!client->closed() && std::chrono::steady_clock::now() < close_deadline) {
